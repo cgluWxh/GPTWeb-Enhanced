@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Web Enhanced: Copy & Bookmark
 // @namespace    https://831.moe/
-// @version      1.3.2
+// @version      1.3.7
 // @description  Copy selected text as Markdown, bookmark selections, and jump to them later. Works on ChatGPT Web.
 // @author       cgluWxh
 // @match        https://chat.openai.com/*
@@ -148,6 +148,7 @@
   const MAX_CONVERSATION_PAGES = 50;
   const DOM_PAGE_LOAD_TIMEOUT = 5000;
   const MESSAGE_MOUNT_TIMEOUT = 5000;
+  const HIGHLIGHT_NAVIGATION_THROTTLE = 250;
   const IGNORED_TEXT_SELECTOR = [
     'script', 'style', 'noscript', 'textarea', 'input', 'select',
     'button', 'svg', '[aria-hidden="true"]', '.select-none',
@@ -193,6 +194,8 @@
   let persistentHighlightObserver = null;
   let persistentHighlightMutationObserver = null;
   let persistentHighlightRefreshTimer = null;
+  let lastHighlightNavigationAt = -Infinity;
+  let highlightNavigationInFlight = false;
   let consumedBookmarkDeepLink = '';
   let activeBookmarkDeepLink = '';
 
@@ -513,7 +516,132 @@
     // Wait for the selection to be updated before checking it.
     requestAnimationFrame(() => {
       showBookmarkButtonForCurrentSelection(event.clientX, event.clientY);
+      handlePersistentHighlightMouseUp(event);
     });
+  }
+
+  function handlePersistentHighlightMouseUp(event) {
+    if (
+      event.button !== 0 ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      event.shiftKey ||
+      highlightNavigationInFlight ||
+      typeof CSS.highlights?.highlightsFromPoint !== 'function'
+    ) {
+      return;
+    }
+
+    const target = getParentElement(event.target);
+
+    if (
+      !target ||
+      bookmarkButton?.contains(target) ||
+      bookmarkWindow?.contains(target) ||
+      target.closest(
+        '#tm-cloud-menu, a, button, input, textarea, select, [contenteditable="true"]'
+      )
+    ) {
+      return;
+    }
+
+    const selection = window.getSelection();
+
+    // A mouseup that completes a drag selection must keep the normal
+    // selection/bookmark workflow instead of turning into navigation.
+    if (
+      selection &&
+      !selection.isCollapsed &&
+      selection.toString().trim()
+    ) {
+      return;
+    }
+
+    const hit = findPersistentHighlightAtPoint(
+      event.clientX,
+      event.clientY
+    );
+
+    if (!hit || (hit.kind === 'target' && !hit.bookmark.replyContent)) {
+      return;
+    }
+
+    const now = performance.now();
+
+    if (now - lastHighlightNavigationAt < HIGHLIGHT_NAVIGATION_THROTTLE) {
+      return;
+    }
+
+    lastHighlightNavigationAt = now;
+    highlightNavigationInFlight = true;
+
+    const navigation = hit.kind === 'reply'
+      ? jumpToBookmark(hit.bookmark)
+      : jumpToReply(hit.bookmark);
+
+    void Promise.resolve(navigation)
+      .catch(error => {
+        console.error('[Text Bookmarks] Highlight navigation failed:', error);
+      })
+      .finally(() => {
+        highlightNavigationInFlight = false;
+      });
+  }
+
+  function findPersistentHighlightAtPoint(x, y) {
+    const hits = CSS.highlights.highlightsFromPoint(x, y);
+    const candidates = [];
+
+    for (const hit of hits) {
+      if (
+        hit.highlight !== persistentBookmarkHighlight &&
+        hit.highlight !== persistentReplyHighlight
+      ) {
+        continue;
+      }
+
+      const hitRanges = new Set(hit.ranges);
+
+      for (const entry of persistentHighlightRanges.values()) {
+        if (
+          entry.highlight !== hit.highlight ||
+          !hitRanges.has(entry.range)
+        ) {
+          continue;
+        }
+
+        const bookmark = bookmarks.find(
+          item => item.id === entry.bookmarkId
+        );
+
+        if (bookmark) {
+          candidates.push({
+            bookmark,
+            kind: entry.kind,
+            range: entry.range,
+          });
+        }
+      }
+    }
+
+    candidates.sort((left, right) => {
+      if (left.kind !== right.kind) {
+        return left.kind === 'reply' ? -1 : 1;
+      }
+
+      const leftLength = left.range.toString().length;
+      const rightLength = right.range.toString().length;
+
+      if (leftLength !== rightLength) {
+        return leftLength - rightLength;
+      }
+
+      return bookmarks.indexOf(left.bookmark) -
+        bookmarks.indexOf(right.bookmark);
+    });
+
+    return candidates[0] || null;
   }
 
   function handleKeyboardSelection(event) {
@@ -806,7 +934,8 @@
   function createBookmarkFromPendingSelection(
     replyContent = '',
     selectionInfo = pendingSelection,
-    replyTurnID = null
+    replyTurnID = null,
+    replyQuestion = ''
   ) {
     if (!selectionInfo) {
       hideBookmarkButton();
@@ -827,6 +956,7 @@
       if (replyContent) {
         existingBookmark.replyContent = replyContent.trim();
         applyReplyLocator(existingBookmark, replyTurnID);
+        applyReplyQuestion(existingBookmark, replyQuestion);
       }
       bookmarks.unshift(existingBookmark);
       saveBookmarks();
@@ -858,6 +988,7 @@
       text: selectionInfo.text,
       formulaLatex: selectionInfo.formulaLatex,
       replyContent: replyContent.trim() || null,
+      replyQuestion: String(replyQuestion ?? '').trim() || null,
       turnID: selectionInfo.turnID,
       replyTurnID: isValidTurnID(replyTurnID)
         ? replyTurnID
@@ -887,6 +1018,7 @@
     };
 
     applyReplyLocator(bookmark, replyTurnID);
+    applyReplyQuestion(bookmark, replyQuestion);
     bookmarks.unshift(bookmark);
     saveBookmarks();
     void enrichBookmarkLocators(bookmark);
@@ -990,6 +1122,21 @@
     }
   }
 
+  function applyReplyQuestion(bookmark, replyQuestion) {
+    const question = String(replyQuestion ?? '').trim();
+
+    if (!question) return;
+
+    bookmark.replyQuestion = question;
+
+    if (!bookmark.title || bookmark.autoGeneratedTitle) {
+      bookmark.title = `${normalizeText(bookmark.text)} → ${normalizeText(
+        question
+      )}`;
+      bookmark.autoGeneratedTitle = true;
+    }
+  }
+
   function hasNonEmptyOffsets(start, end) {
     return (
       Number.isInteger(start) &&
@@ -1053,7 +1200,7 @@
       return false;
     }
 
-    const range = locateBookmarkRange(scrollRoot, bookmark);
+    const range = locateAnchoredBookmarkRange(scrollRoot, bookmark);
 
     if (!range) {
       if (showFailure) {
@@ -1083,7 +1230,10 @@
         return;
       }
 
-      const freshRange = locateBookmarkRange(freshScrollRoot, bookmark);
+      const freshRange = locateAnchoredBookmarkRange(
+        freshScrollRoot,
+        bookmark
+      );
 
       if (!freshRange) {
         return;
@@ -1138,7 +1288,7 @@
       return false;
     }
 
-    const match = findReplyMatch(searchRoot, bookmark.replyContent);
+    const match = findAnchoredReplyMatch(searchRoot, bookmark);
 
     if (!match) {
       if (showFailure) {
@@ -1619,6 +1769,35 @@
     return null;
   }
 
+  function findAnchoredReplyMatch(searchRoot, bookmark) {
+    const messageId = bookmark.replyMessageId;
+
+    if (messageId) {
+      const message = findMessageById(messageId);
+
+      if (!message || !searchRoot.contains(message)) return null;
+
+      const range = locateByNormalizedText(message, {
+        text: bookmark.replyContent,
+      });
+
+      return range
+        ? { targetMessage: message, targetRange: range }
+        : null;
+    }
+
+    const containerIds = getBookmarkContainerIds(bookmark, 'reply');
+
+    if (containerIds.length) {
+      const container = findTurnContainerByIds(containerIds);
+
+      if (!container || !searchRoot.contains(container)) return null;
+      return findReplyMatch(container, bookmark.replyContent);
+    }
+
+    return findReplyMatch(searchRoot, bookmark.replyContent);
+  }
+
   function findTurnContainer(turnID) {
     if (!isValidTurnID(turnID)) {
       return null;
@@ -1763,6 +1942,7 @@
 
       const newTurns = currentTurns.slice(initialTurnCount);
       let replyLocator = null;
+      let replyQuestion = '';
 
       for (let index = newTurns.length - 1; index >= 0; index--) {
         const match = findReplyMatch(newTurns[index], replyContent);
@@ -1781,6 +1961,10 @@
               'data-turn-id-container'
             ) || null,
           };
+          replyQuestion = extractReplyQuestion(
+            match.targetMessage.innerText,
+            replyContent
+          );
           break;
         }
       }
@@ -1789,13 +1973,40 @@
         createBookmarkFromPendingSelection(
           replyContent,
           selectionInfo,
-          replyLocator
+          replyLocator,
+          replyQuestion
         );
         showToast('Reply has been sent and Bookmark added');
       }
     }, 250);
 
     replyTurnMonitorTimers.add(timer);
+  }
+
+  function extractReplyQuestion(messageText, replyContent) {
+    const text = String(messageText ?? '').replace(/\r\n?/g, '\n');
+    const wantedQuote = String(replyContent ?? '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .find(line => /^\s*>/.test(line));
+    const normalizedWantedQuote = normalizeText(
+      wantedQuote?.replace(/^\s*>\s*/, '')
+    );
+
+    if (!text || !normalizedWantedQuote) return '';
+
+    const quotePattern = /^[\t ]*>[\t ]*(.*)$/gm;
+    const quotes = [...text.matchAll(quotePattern)];
+    const quoteIndex = quotes.findIndex(match =>
+      normalizeText(match[1]) === normalizedWantedQuote
+    );
+
+    if (quoteIndex === -1) return '';
+
+    const start = quotes[quoteIndex].index + quotes[quoteIndex][0].length;
+    const end = quotes[quoteIndex + 1]?.index ?? text.length;
+
+    return text.slice(start, end).trim();
   }
 
   function clearReplyTurnMonitors() {
@@ -1813,6 +2024,33 @@
       locateKatexFormula(scrollRoot, bookmark) ||
       locateByTextContext(scrollRoot, bookmark)
     );
+  }
+
+  function locateAnchoredBookmarkRange(scrollRoot, bookmark) {
+    // A saved message id is authoritative. If that message is not mounted,
+    // returning null forces jumpToBookmark() to mount its Turn instead of
+    // accepting identical text from the current viewport (notably the quote
+    // inside a reply header).
+    if (bookmark.messageId) {
+      return locateInMessage(bookmark);
+    }
+
+    const containerIds = getBookmarkContainerIds(bookmark, 'target');
+
+    if (containerIds.length) {
+      const container = findTurnContainerByIds(containerIds);
+
+      if (!container || !scrollRoot.contains(container)) return null;
+
+      return (
+        locateKatexFormula(container, bookmark) ||
+        locateByTextContext(container, bookmark)
+      );
+    }
+
+    // Only records without a stable message/Turn locator may use the legacy
+    // conversation-wide recovery path.
+    return locateBookmarkRange(scrollRoot, bookmark);
   }
 
   function locateKatexFormula(root, bookmark) {
@@ -1981,6 +2219,7 @@
 
     let bestCandidate = null;
     let bestScore = -Infinity;
+    const expectedStart = getExpectedBookmarkStart(scrollRoot, bookmark);
 
     for (const start of candidates) {
       const end = start + bookmark.text.length;
@@ -1998,7 +2237,7 @@
       const score =
         commonSuffixLength(actualPrefix, bookmark.prefix ?? '') +
         commonPrefixLength(actualSuffix, bookmark.suffix ?? '') -
-        Math.abs(start - (bookmark.start ?? start)) * 0.001;
+        Math.abs(start - (expectedStart ?? start)) * 0.001;
 
       if (score > bestScore) {
         bestScore = score;
@@ -2025,10 +2264,46 @@
       return null;
     }
 
-    const normalizedIndex = mapping.text.indexOf(normalizedNeedle);
+    const candidates = findAllOccurrences(mapping.text, normalizedNeedle);
 
-    if (normalizedIndex === -1) {
+    if (!candidates.length) {
       return null;
+    }
+
+    const normalizedPrefix = normalizeText(bookmark.prefix);
+    const normalizedSuffix = normalizeText(bookmark.suffix);
+    const expectedStart = getExpectedBookmarkStart(scrollRoot, bookmark);
+    let normalizedIndex = candidates[0];
+    let bestScore = -Infinity;
+
+    for (const candidate of candidates) {
+      const candidateEnd = candidate + normalizedNeedle.length;
+      const originalStart = mapping.originalOffsets[candidate];
+      const score =
+        commonSuffixLength(
+          normalizeText(
+            mapping.text.slice(
+              Math.max(0, candidate - CONTEXT_LENGTH),
+              candidate
+            )
+          ),
+          normalizedPrefix
+        ) +
+        commonPrefixLength(
+          normalizeText(
+            mapping.text.slice(
+              candidateEnd,
+              candidateEnd + CONTEXT_LENGTH
+            )
+          ),
+          normalizedSuffix
+        ) -
+        Math.abs(originalStart - (expectedStart ?? originalStart)) * 0.001;
+
+      if (score > bestScore) {
+        bestScore = score;
+        normalizedIndex = candidate;
+      }
     }
 
     const normalizedEnd =
@@ -2043,6 +2318,22 @@
       originalStart,
       originalEnd
     );
+  }
+
+  function getExpectedBookmarkStart(root, bookmark) {
+    const rootMessageId = root.matches?.(MESSAGE_SELECTOR)
+      ? root.getAttribute('data-message-id')
+      : null;
+
+    if (
+      rootMessageId &&
+      rootMessageId === bookmark.messageId &&
+      Number.isInteger(bookmark.messageStart)
+    ) {
+      return bookmark.messageStart;
+    }
+
+    return Number.isInteger(bookmark.start) ? bookmark.start : null;
   }
 
   function scrollRangeToCenter(scrollRoot, range) {
@@ -2187,12 +2478,12 @@
       }
 
       if (bookmark.replyContent) {
-        const replyMatch = findReplyMatch(container, bookmark.replyContent);
-        if (replyMatch) {
+        const replyRange = locatePersistentReplyRange(container, bookmark);
+        if (replyRange) {
           setPersistentHighlightRange(
             bookmark.id,
             'reply',
-            replyMatch.targetRange
+            replyRange
           );
         }
       }
@@ -2202,36 +2493,90 @@
   function locatePersistentBookmarkRange(container, bookmark) {
     if (!bookmark?.text) return null;
 
-    // Use the strongest locator first, but only accept it when it belongs to
-    // this visible turn. Old records then fall through to local text/context
-    // recovery without scanning the rest of the conversation.
-    const messageRange = locateInMessage(bookmark);
-    if (
-      messageRange &&
-      container.contains(messageRange.startContainer) &&
-      container.contains(messageRange.endContainer)
-    ) {
-      return messageRange;
+    // Resolve once against the whole conversation root and only paint the
+    // turn that owns the winning range. Searching every visible turn
+    // independently makes identical text look like multiple bookmarks.
+    const scrollRoot = container.closest(SCROLL_ROOT_SELECTOR);
+    const range = scrollRoot
+      ? locateAnchoredBookmarkRange(scrollRoot, bookmark)
+      : null;
+
+    return isRangeInsideContainer(range, container) ? range : null;
+  }
+
+  function locatePersistentReplyRange(container, bookmark) {
+    const replyContent = normalizeText(bookmark.replyContent);
+
+    if (!replyContent) return null;
+
+    // Newer bookmarks have a stable reply message id. Do not let another
+    // message containing the same text take its place while that message is
+    // mounted elsewhere in the document.
+    const replyMessage = findMessageById(bookmark.replyMessageId);
+
+    if (replyMessage) {
+      if (!container.contains(replyMessage)) return null;
+      return locateByNormalizedText(replyMessage, {
+        text: replyContent,
+      });
     }
 
-    return (
-      locateKatexFormula(container, bookmark) ||
-      locateByTextContext(container, bookmark)
+    // If the message id is stale or belongs to an older bookmark, constrain
+    // text recovery to the recorded turn before considering legacy hints.
+    const containerIds = getBookmarkContainerIds(bookmark, 'reply');
+    const containerId = container.getAttribute('data-turn-id-container');
+
+    if (containerIds.length) {
+      if (!containerIds.includes(containerId)) return null;
+      return findReplyMatch(container, replyContent)?.targetRange || null;
+    }
+
+    if (isValidTurnID(bookmark.replyTurnID)) {
+      if (getTurnIndex(container) !== bookmark.replyTurnID) return null;
+      return findReplyMatch(container, replyContent)?.targetRange || null;
+    }
+
+    // Very old records may contain only reply text. Pick one conversation-wide
+    // match, then highlight it only when its owning turn is visited.
+    const scrollRoot = container.closest(SCROLL_ROOT_SELECTOR);
+    const match = findReplyMatch(scrollRoot, replyContent);
+    return isRangeInsideContainer(match?.targetRange, container)
+      ? match.targetRange
+      : null;
+  }
+
+  function isRangeInsideContainer(range, container) {
+    return Boolean(
+      range &&
+      container.contains(range.startContainer) &&
+      container.contains(range.endContainer)
     );
   }
 
   function setPersistentHighlightRange(bookmarkId, kind, range) {
     const key = `${bookmarkId}:${kind}`;
-    const highlight = kind === 'reply'
+    const bookmark = bookmarks.find(item => item.id === bookmarkId);
+    const highlight =
+      kind === 'reply' || (kind === 'target' && bookmark?.replyContent)
       ? persistentReplyHighlight
       : persistentBookmarkHighlight;
     const previous = persistentHighlightRanges.get(key);
 
-    if (!highlight || previous?.range === range) return;
+    if (
+      !highlight ||
+      (previous?.range === range && previous.highlight === highlight)
+    ) {
+      return;
+    }
     if (previous) previous.highlight.delete(previous.range);
 
     highlight.add(range);
-    persistentHighlightRanges.set(key, { highlight, range });
+    persistentHighlightRanges.set(key, {
+      bookmarkId,
+      kind,
+      highlight,
+      range,
+    });
   }
 
   function prunePersistentHighlightRanges() {
@@ -3454,8 +3799,10 @@
 
     if (title && title !== bookmark.text) {
       bookmark.title = title;
+      bookmark.autoGeneratedTitle = false;
     } else {
       delete bookmark.title;
+      delete bookmark.autoGeneratedTitle;
     }
 
     saveBookmarks();
