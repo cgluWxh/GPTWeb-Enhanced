@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Web Enhanced: Copy & Bookmark
 // @namespace    https://831.moe/
-// @version      1.4.3
+// @version      1.4.4
 // @description  Copy selected text as Markdown, bookmark selections, and jump to them later. Works on ChatGPT Web.
 // @author       cgluWxh
 // @match        https://chat.openai.com/*
@@ -354,6 +354,22 @@
     await kv.setItem(urlKey, storedBookmarks);
   }
 
+  async function cloudRemove(urlKey) {
+    const kv = await ensureCloudKv();
+
+    if (typeof kv.removeItem === 'function') {
+      await kv.removeItem(urlKey);
+      return;
+    }
+
+    if (typeof kv.deleteItem === 'function') {
+      await kv.deleteItem(urlKey);
+      return;
+    }
+
+    throw new Error('Cloud KV storage does not support key removal');
+  }
+
   async function loadBookmarks(urlKey = currentUrlKey) {
     if (isCloudLoggedIn()) {
       try {
@@ -374,10 +390,20 @@
   async function saveBookmarks() {
     try {
       if (isCloudLoggedIn()) {
-        await cloudSave(currentUrlKey, bookmarks);
+        if (bookmarks.length) {
+          await cloudSave(currentUrlKey, bookmarks);
+        } else {
+          await cloudRemove(currentUrlKey);
+        }
         return;
       }
-      localStorage.setItem(getStorageKey(), JSON.stringify(bookmarks));
+      const storageKey = getStorageKey();
+
+      if (bookmarks.length) {
+        localStorage.setItem(storageKey, JSON.stringify(bookmarks));
+      } else {
+        localStorage.removeItem(storageKey);
+      }
     } catch (error) {
       console.error('[Text Bookmarks] Save failed:', error);
       showToast('Bookmark save failed');
