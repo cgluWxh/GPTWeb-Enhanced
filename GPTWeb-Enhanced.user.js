@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Web Enhanced: Copy & Bookmark
 // @namespace    https://831.moe/
-// @version      1.4.4
+// @version      1.5.1
 // @description  Copy selected text as Markdown, bookmark selections, and jump to them later. Works on ChatGPT Web.
 // @author       cgluWxh
 // @match        https://chat.openai.com/*
@@ -178,6 +178,7 @@
         const messages = Array.isArray(payload.messages)
           ? payload.messages
           : [];
+        indexConversationMessages(conversationId, messages);
         upsertOutlineMessages(conversationId, messages);
       })
       .catch(error => {
@@ -261,6 +262,7 @@
   let autoExpandTimer = null;
   const replyTurnMonitorTimers = new Set();
   const conversationApiCache = new Map();
+  const outlineHistoricalPageCache = new Map();
   const outlineMessages = new Map();
   const persistentHighlightRanges = new Map();
   const observedTurnContainers = new WeakSet();
@@ -272,10 +274,13 @@
   let persistentHighlightRefreshTimer = null;
   let lastHighlightNavigationAt = -Infinity;
   let highlightNavigationInFlight = false;
+  let highlightSingleClickTimer = null;
+  let suppressNextHighlightDoubleClick = false;
   let outlineLoadedConversationId = '';
   let outlineLoadingPromise = null;
   let outlineLoadGeneration = 0;
   let outlineStatusMessage = '';
+  let outlineNextBefore = null;
   let outlineLoadedPageCount = 0;
   let outlineHasMore = false;
   let outlinePageLoading = false;
@@ -291,6 +296,11 @@
     createBookmarkWindow();
 
     document.addEventListener('mouseup', handleSelectionEnd, true);
+    document.addEventListener(
+      'dblclick',
+      handlePersistentHighlightDoubleClick,
+      true
+    );
     document.addEventListener('keyup', handleKeyboardSelection, true);
     document.addEventListener('mousedown', handleDocumentMouseDown, true);
     document.addEventListener('selectionchange', handleSelectionChange);
@@ -625,8 +635,9 @@
   function handleSelectionEnd(event) {
     // Wait for the selection to be updated before checking it.
     requestAnimationFrame(() => {
-      showBookmarkButtonForCurrentSelection(event.clientX, event.clientY);
-      handlePersistentHighlightMouseUp(event);
+      if (!handlePersistentHighlightMouseUp(event)) {
+        showBookmarkButtonForCurrentSelection(event.clientX, event.clientY);
+      }
     });
   }
 
@@ -637,10 +648,9 @@
       event.metaKey ||
       event.altKey ||
       event.shiftKey ||
-      highlightNavigationInFlight ||
       typeof CSS.highlights?.highlightsFromPoint !== 'function'
     ) {
-      return;
+      return false;
     }
 
     const target = getParentElement(event.target);
@@ -653,8 +663,15 @@
         '#tm-cloud-menu, a, button, input, textarea, select, [contenteditable="true"]'
       )
     ) {
-      return;
+      return false;
     }
+
+    const hit = findPersistentHighlightAtPoint(
+      event.clientX,
+      event.clientY
+    );
+
+    if (!hit) return false;
 
     const selection = window.getSelection();
 
@@ -663,20 +680,89 @@
     if (
       selection &&
       !selection.isCollapsed &&
-      selection.toString().trim()
+      selection.toString().trim() &&
+      event.detail <= 1
+    ) {
+      return false;
+    }
+
+    if (event.detail > 1) {
+      clearTimeout(highlightSingleClickTimer);
+      highlightSingleClickTimer = null;
+      suppressNextHighlightDoubleClick = true;
+      setTimeout(() => {
+        suppressNextHighlightDoubleClick = false;
+      }, 0);
+      hideBookmarkButton();
+      clearBrowserSelection();
+
+      if (highlightNavigationInFlight) return true;
+
+      if (hit.kind === 'target' && !hit.bookmark.replyContent) {
+        startReplyFromBookmarkHighlight(hit);
+      } else {
+        runHighlightNavigation(hit);
+      }
+      return true;
+    }
+
+    clearTimeout(highlightSingleClickTimer);
+    highlightSingleClickTimer = window.setTimeout(() => {
+      highlightSingleClickTimer = null;
+      selectPersistentHighlightRange(
+        hit.range,
+        event.clientX,
+        event.clientY
+      );
+    }, 220);
+    return true;
+  }
+
+  function handlePersistentHighlightDoubleClick(event) {
+    if (suppressNextHighlightDoubleClick) {
+      suppressNextHighlightDoubleClick = false;
+      event.preventDefault();
+      return;
+    }
+
+    if (
+      typeof CSS.highlights?.highlightsFromPoint !== 'function' ||
+      !findPersistentHighlightAtPoint(event.clientX, event.clientY)
     ) {
       return;
     }
 
-    const hit = findPersistentHighlightAtPoint(
-      event.clientX,
-      event.clientY
-    );
+    event.preventDefault();
+    hideBookmarkButton();
+    clearBrowserSelection();
+  }
 
-    if (!hit || (hit.kind === 'target' && !hit.bookmark.replyContent)) {
+  function selectPersistentHighlightRange(range, x, y) {
+    const startElement = getParentElement(range?.startContainer);
+    const endElement = getParentElement(range?.endContainer);
+
+    if (!startElement?.isConnected || !endElement?.isConnected) return null;
+
+    const selection = window.getSelection();
+    const selectedRange = range.cloneRange();
+    selection?.removeAllRanges();
+    selection?.addRange(selectedRange);
+    showBookmarkButtonForCurrentSelection(x, y);
+    return pendingSelection;
+  }
+
+  function startReplyFromBookmarkHighlight(hit) {
+    const selectionInfo = selectPersistentHighlightRange(hit.range);
+
+    if (!selectionInfo) {
+      showToast('Cannot select this Bookmark');
       return;
     }
 
+    replyToPendingSelection(hit.bookmark.id);
+  }
+
+  function runHighlightNavigation(hit) {
     const now = performance.now();
 
     if (now - lastHighlightNavigationAt < HIGHLIGHT_NAVIGATION_THROTTLE) {
@@ -778,6 +864,11 @@
   }
 
   function handleDocumentMouseDown(event) {
+    if (highlightSingleClickTimer) {
+      clearTimeout(highlightSingleClickTimer);
+      highlightSingleClickTimer = null;
+    }
+
     if (
       bookmarkButton?.contains(event.target) ||
       bookmarkWindow?.contains(event.target)
@@ -1045,16 +1136,22 @@
     replyContent = '',
     selectionInfo = pendingSelection,
     replyTurnID = null,
-    replyQuestion = ''
+    replyQuestion = '',
+    upgradeBookmarkId = null
   ) {
     if (!selectionInfo) {
       hideBookmarkButton();
       return false;
     }
 
-    const existingIndex = bookmarks.findIndex(bookmark =>
-      isSameBookmarkLocation(bookmark, selectionInfo)
-    );
+    const upgradeIndex = upgradeBookmarkId
+      ? bookmarks.findIndex(bookmark => bookmark.id === upgradeBookmarkId)
+      : -1;
+    const existingIndex = upgradeIndex !== -1
+      ? upgradeIndex
+      : bookmarks.findIndex(bookmark =>
+          isSameBookmarkLocation(bookmark, selectionInfo)
+        );
 
     if (existingIndex !== -1) {
       const [existingBookmark] = bookmarks.splice(existingIndex, 1);
@@ -1601,6 +1698,16 @@
     return cache;
   }
 
+  function indexConversationMessages(conversationId, messages) {
+    const cache = getConversationCache(conversationId);
+
+    for (const message of messages) {
+      if (!message?.id || cache.messageIds.has(message.id)) continue;
+      cache.messageIds.add(message.id);
+      cache.messages.push(message);
+    }
+  }
+
   async function fetchNextConversationPage(conversationId, cache) {
     const base = `/backend-api/conversations/${encodeURIComponent(
       conversationId
@@ -1638,11 +1745,7 @@
 
     cache.pages.push(pageMessages);
 
-    for (const message of pageMessages) {
-      if (!message?.id || cache.messageIds.has(message.id)) continue;
-      cache.messageIds.add(message.id);
-      cache.messages.push(message);
-    }
+    indexConversationMessages(conversationId, pageMessages);
 
     cache.initialized = true;
     cache.nextBefore = data.page_info?.start_cursor || null;
@@ -1650,6 +1753,68 @@
       !data.page_info?.has_previous_page ||
       !cache.nextBefore ||
       pageMessages.length === 0;
+  }
+
+  async function fetchOutlineConversationPage(conversationId, before) {
+    const historicalKey = before
+      ? `${conversationId}:${before}`
+      : '';
+
+    if (historicalKey && outlineHistoricalPageCache.has(historicalKey)) {
+      return outlineHistoricalPageCache.get(historicalKey);
+    }
+
+    const base = `/backend-api/conversations/${encodeURIComponent(
+      conversationId
+    )}`;
+    const url = before
+      ? `${base}/messages?before=${encodeURIComponent(
+          before
+        )}&include_has_versions=true&num_turns=${CONVERSATION_PAGE_SIZE}`
+      : `${base}?include_has_versions=true&num_turns=${CONVERSATION_PAGE_SIZE}`;
+    const session = await waitForChatGptRequestAuth();
+
+    if (!session.token) {
+      throw new Error(
+        'ChatGPT request token has not been captured; reload the page and try again'
+      );
+    }
+
+    const response = await fetch(url, {
+      cache: before ? 'default' : 'no-store',
+      credentials: 'include',
+      headers: {
+        Accept: 'application/json',
+        Authorization: `Bearer ${session.token}`,
+        ...(session.accountId
+          ? { 'chatgpt-account-id': session.accountId }
+          : {}),
+      },
+    });
+
+    if (!response.ok) {
+      throw new Error(`Conversation API returned ${response.status}`);
+    }
+
+    const data = await response.json();
+    const messages = Array.isArray(data.messages) ? data.messages : [];
+    const page = {
+      messages,
+      nextBefore: data.page_info?.start_cursor || null,
+      hasPreviousPage: Boolean(
+        data.page_info?.has_previous_page &&
+        data.page_info?.start_cursor &&
+        messages.length
+      ),
+    };
+
+    indexConversationMessages(conversationId, messages);
+
+    if (historicalKey) {
+      outlineHistoricalPageCache.set(historicalKey, page);
+    }
+
+    return page;
   }
 
   async function waitForChatGptRequestAuth(timeout = 3000) {
@@ -1773,14 +1938,10 @@
     if (!conversationId) {
       outlineMessages.clear();
       outlineLoadedConversationId = '';
+      outlineNextBefore = null;
       outlineLoadedPageCount = 0;
       outlineHasMore = false;
       renderOutline('Outline is available after the conversation starts');
-      return;
-    }
-
-    if (outlineLoadedConversationId === conversationId) {
-      renderOutline();
       return;
     }
 
@@ -1789,8 +1950,10 @@
     const generation = ++outlineLoadGeneration;
     outlineLoadedConversationId = conversationId;
     outlineMessages.clear();
+    outlineNextBefore = null;
     outlineLoadedPageCount = 0;
     outlineHasMore = true;
+    outlinePageLoading = false;
     renderOutline('Loading Outline…');
 
     outlineLoadingPromise = loadNextOutlinePage(generation, true)
@@ -1823,23 +1986,17 @@
     renderOutline(initial ? 'Loading Outline…' : undefined);
 
     try {
-      const cache = getConversationCache(conversationId);
-      let pageMessages = cache.pages[outlineLoadedPageCount];
+      const before = initial ? null : outlineNextBefore;
 
-      if (!pageMessages && !cache.exhausted) {
-        if (cache.pages.length >= MAX_CONVERSATION_PAGES) {
-          cache.exhausted = true;
-        } else {
-          if (!cache.loading) {
-            cache.loading = fetchNextConversationPage(conversationId, cache)
-              .finally(() => {
-                cache.loading = null;
-              });
-          }
-          await cache.loading;
-          pageMessages = cache.pages[outlineLoadedPageCount];
-        }
+      if (!initial && !before) {
+        outlineHasMore = false;
+        return;
       }
+
+      const page = await fetchOutlineConversationPage(
+        conversationId,
+        before
+      );
 
       if (
         generation !== outlineLoadGeneration ||
@@ -1848,14 +2005,12 @@
         return;
       }
 
-      if (pageMessages) {
-        outlineLoadedPageCount++;
-        upsertOutlineMessages(conversationId, pageMessages);
-      }
-
+      outlineLoadedPageCount++;
+      outlineNextBefore = page.nextBefore;
+      upsertOutlineMessages(conversationId, page.messages);
       outlineHasMore =
-        outlineLoadedPageCount < cache.pages.length ||
-        !cache.exhausted;
+        page.hasPreviousPage &&
+        outlineLoadedPageCount < MAX_CONVERSATION_PAGES;
       renderOutline('');
     } catch (error) {
       console.error('[Text Bookmarks] Outline page load failed:', error);
@@ -2229,7 +2384,11 @@
     return null;
   }
 
-  function monitorPendingReply(selectionInfo, replyContent) {
+  function monitorPendingReply(
+    selectionInfo,
+    replyContent,
+    upgradeBookmarkId = null
+  ) {
     const initialTurns = getTurnContainers();
     const initialTurnCount = initialTurns.length;
 
@@ -2274,13 +2433,18 @@
       }
 
       if (isValidTurnID(replyLocator?.turnID)) {
-        createBookmarkFromPendingSelection(
+        const result = createBookmarkFromPendingSelection(
           replyContent,
           selectionInfo,
           replyLocator,
-          replyQuestion
+          replyQuestion,
+          upgradeBookmarkId
         );
-        showToast('Reply has been sent and Bookmark added');
+        showToast(
+          result?.status === 'updated'
+            ? 'Reply has been sent and Bookmark updated'
+            : 'Reply has been sent and Bookmark added'
+        );
       }
     }, 250);
 
@@ -3299,7 +3463,9 @@
     const replyButton = document.createElement('button');
     replyButton.type = 'button';
     replyButton.textContent = 'Reply';
-    replyButton.addEventListener('click', replyToPendingSelection);
+    replyButton.addEventListener('click', () => {
+      replyToPendingSelection();
+    });
 
     bookmarkButton.append(addButton, markdownButton, replyButton);
     bookmarkButton.addEventListener(
@@ -3350,7 +3516,7 @@
     showToast('Markdown Copied');
   }
 
-  function replyToPendingSelection() {
+  function replyToPendingSelection(upgradeBookmarkId = null) {
     const selectionInfo = pendingSelection;
 
     if (!selectionInfo?.messageId) {
@@ -3418,7 +3584,7 @@
 
     hideBookmarkButton();
     clearBrowserSelection();
-    monitorPendingReply(selectionInfo, quote);
+    monitorPendingReply(selectionInfo, quote, upgradeBookmarkId);
     showToast('Bookmark will be added after sending');
   }
 
@@ -4610,6 +4776,8 @@
   function handleUrlChange() {
     clearTimeout(autoExpandTimer);
     autoExpandTimer = null;
+    clearTimeout(highlightSingleClickTimer);
+    highlightSingleClickTimer = null;
     clearReplyTurnMonitors();
 
     // history events may fire before location has settled in some frameworks.
@@ -4630,6 +4798,7 @@
       outlineLoadedConversationId = '';
       outlineStatusMessage = '';
       outlineMessages.clear();
+      outlineNextBefore = null;
       outlineLoadedPageCount = 0;
       outlineHasMore = false;
       outlinePageLoading = false;
