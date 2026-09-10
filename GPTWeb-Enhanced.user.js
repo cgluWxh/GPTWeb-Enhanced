@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Web Enhanced: Copy & Bookmark
 // @namespace    https://831.moe/
-// @version      1.3.7
+// @version      1.4.3
 // @description  Copy selected text as Markdown, bookmark selections, and jump to them later. Works on ChatGPT Web.
 // @author       cgluWxh
 // @match        https://chat.openai.com/*
@@ -73,7 +73,26 @@
         // Authentication capture must never interfere with ChatGPT requests.
       }
 
-      return nativeFetch.apply(this, arguments);
+      const responsePromise = nativeFetch.apply(this, arguments);
+
+      try {
+        const rawUrl =
+          typeof input === 'string' || input instanceof URL
+            ? String(input)
+            : input?.url || '';
+        const url = new URL(rawUrl, location.origin);
+
+        if (
+          url.origin === location.origin &&
+          url.pathname === '/backend-api/f/conversation'
+        ) {
+          observeOutlineConversationRequest(input, init, responsePromise);
+        }
+      } catch {
+        // Outline updates are best-effort and must not affect the request.
+      }
+
+      return responsePromise;
     };
 
     try {
@@ -137,6 +156,53 @@
     return '';
   }
 
+  function observeOutlineConversationRequest(input, init, responsePromise) {
+    void readConversationRequestPayload(input, init)
+      .then(async payload => {
+        if (!payload || payload.action !== 'next') return;
+
+        const conversationId =
+          payload.conversation_id || getConversationId();
+
+        if (
+          !conversationId ||
+          conversationId !== outlineLoadedConversationId ||
+          conversationId !== getConversationId()
+        ) {
+          return;
+        }
+
+        const response = await responsePromise;
+        if (!response?.ok) return;
+
+        const messages = Array.isArray(payload.messages)
+          ? payload.messages
+          : [];
+        upsertOutlineMessages(conversationId, messages);
+      })
+      .catch(error => {
+        console.debug('[Text Bookmarks] Outline request ignored:', error);
+      });
+  }
+
+  async function readConversationRequestPayload(input, init) {
+    const body = init?.body;
+
+    if (typeof body === 'string') {
+      return JSON.parse(body);
+    }
+
+    if (body && typeof body === 'object' && !(body instanceof ReadableStream)) {
+      return body;
+    }
+
+    if (typeof input?.clone === 'function') {
+      return JSON.parse(await input.clone().text());
+    }
+
+    return null;
+  }
+
   const SCROLL_ROOT_SELECTOR = 'div[data-scroll-root]';
   const STORAGE_PREFIX = 'tm-text-bookmarks:';
   const DATA_VERSION_KEY = `${STORAGE_PREFIX}data-version`;
@@ -157,6 +223,8 @@
   ].join(',');
 
   const MAX_TITLE_LENGTH = 100;
+  const OUTLINE_PREVIEW_LENGTH = 100;
+  const OUTLINE_QUOTE_LENGTH = 40;
   const CONTEXT_LENGTH = 80;
 
   // Cloud sync (MoEngine). Set CLOUD_BASE_URL to your engine's public origin.
@@ -181,11 +249,19 @@
   let bookmarkWindow = null;
   let bookmarkList = null;
   let emptyMessage = null;
+  let bookmarkPanel = null;
+  let outlinePanel = null;
+  let outlineList = null;
+  let outlineEmptyMessage = null;
+  let outlineLoadMoreSentinel = null;
+  let bookmarkTabButton = null;
+  let outlineTabButton = null;
 
   let highlightCleanupTimer = null;
   let autoExpandTimer = null;
   const replyTurnMonitorTimers = new Set();
   const conversationApiCache = new Map();
+  const outlineMessages = new Map();
   const persistentHighlightRanges = new Map();
   const observedTurnContainers = new WeakSet();
   const intersectingTurnContainers = new Set();
@@ -196,6 +272,14 @@
   let persistentHighlightRefreshTimer = null;
   let lastHighlightNavigationAt = -Infinity;
   let highlightNavigationInFlight = false;
+  let outlineLoadedConversationId = '';
+  let outlineLoadingPromise = null;
+  let outlineLoadGeneration = 0;
+  let outlineStatusMessage = '';
+  let outlineLoadedPageCount = 0;
+  let outlineHasMore = false;
+  let outlinePageLoading = false;
+  let outlineIntersectionObserver = null;
   let consumedBookmarkDeepLink = '';
   let activeBookmarkDeepLink = '';
 
@@ -1483,6 +1567,7 @@
         nextBefore: null,
         exhausted: false,
         loading: null,
+        pages: [],
       };
       conversationApiCache.set(conversationId, cache);
     }
@@ -1524,6 +1609,8 @@
 
     const data = await response.json();
     const pageMessages = Array.isArray(data.messages) ? data.messages : [];
+
+    cache.pages.push(pageMessages);
 
     for (const message of pageMessages) {
       if (!message?.id || cache.messageIds.has(message.id)) continue;
@@ -1611,6 +1698,197 @@
     return parts
       .filter(part => typeof part === 'string')
       .join('\n');
+  }
+
+  function upsertOutlineMessages(conversationId, messages) {
+    if (conversationId !== outlineLoadedConversationId) return;
+
+    const cache = conversationApiCache.get(conversationId);
+
+    for (const message of messages) {
+      if (!message?.id || message.author?.role !== 'user') continue;
+
+      const text = getApiMessageText(message).trim();
+      if (!text) continue;
+
+      const exchangeId = message.metadata?.turn_exchange_id || null;
+      const exchangeUserIds = exchangeId
+        ? (cache?.messages || [])
+            .filter(item =>
+              item.author?.role === 'user' &&
+              item.metadata?.turn_exchange_id === exchangeId
+            )
+            .map(item => item.id)
+        : [];
+      const previous = outlineMessages.get(message.id);
+
+      outlineMessages.set(message.id, {
+        id: message.id,
+        conversationId,
+        createTime: Number(message.create_time) || Date.now() / 1000,
+        text,
+        displayText: getNaturalUserMessageText(text),
+        turnExchangeId: exchangeId,
+        containerIds: mergeUniqueIds(
+          previous?.containerIds,
+          [message.id],
+          exchangeUserIds
+        ),
+      });
+    }
+
+    if (outlineMessages.size) outlineStatusMessage = '';
+    renderOutline();
+  }
+
+  async function ensureOutlineLoaded() {
+    const conversationId = getConversationId();
+
+    if (!conversationId) {
+      outlineMessages.clear();
+      outlineLoadedConversationId = '';
+      outlineLoadedPageCount = 0;
+      outlineHasMore = false;
+      renderOutline('Outline is available after the conversation starts');
+      return;
+    }
+
+    if (outlineLoadedConversationId === conversationId) {
+      renderOutline();
+      return;
+    }
+
+    if (outlineLoadingPromise) return outlineLoadingPromise;
+
+    const generation = ++outlineLoadGeneration;
+    outlineLoadedConversationId = conversationId;
+    outlineMessages.clear();
+    outlineLoadedPageCount = 0;
+    outlineHasMore = true;
+    renderOutline('Loading Outline…');
+
+    outlineLoadingPromise = loadNextOutlinePage(generation, true)
+      .finally(() => {
+        if (generation === outlineLoadGeneration) {
+          outlineLoadingPromise = null;
+        }
+      });
+
+    return outlineLoadingPromise;
+  }
+
+  async function loadNextOutlinePage(
+    generation = outlineLoadGeneration,
+    initial = false
+  ) {
+    const conversationId = outlineLoadedConversationId;
+
+    if (
+      outlinePageLoading ||
+      !outlineHasMore ||
+      !conversationId ||
+      generation !== outlineLoadGeneration ||
+      conversationId !== getConversationId()
+    ) {
+      return;
+    }
+
+    outlinePageLoading = true;
+    renderOutline(initial ? 'Loading Outline…' : undefined);
+
+    try {
+      const cache = getConversationCache(conversationId);
+      let pageMessages = cache.pages[outlineLoadedPageCount];
+
+      if (!pageMessages && !cache.exhausted) {
+        if (cache.pages.length >= MAX_CONVERSATION_PAGES) {
+          cache.exhausted = true;
+        } else {
+          if (!cache.loading) {
+            cache.loading = fetchNextConversationPage(conversationId, cache)
+              .finally(() => {
+                cache.loading = null;
+              });
+          }
+          await cache.loading;
+          pageMessages = cache.pages[outlineLoadedPageCount];
+        }
+      }
+
+      if (
+        generation !== outlineLoadGeneration ||
+        conversationId !== outlineLoadedConversationId
+      ) {
+        return;
+      }
+
+      if (pageMessages) {
+        outlineLoadedPageCount++;
+        upsertOutlineMessages(conversationId, pageMessages);
+      }
+
+      outlineHasMore =
+        outlineLoadedPageCount < cache.pages.length ||
+        !cache.exhausted;
+      renderOutline('');
+    } catch (error) {
+      console.error('[Text Bookmarks] Outline page load failed:', error);
+      if (generation === outlineLoadGeneration && initial) {
+        renderOutline('Cannot load Outline');
+        outlineLoadedConversationId = '';
+        outlineHasMore = false;
+      } else if (generation === outlineLoadGeneration) {
+        outlineHasMore = false;
+        showToast('Cannot load more Outline messages');
+      }
+    } finally {
+      if (generation === outlineLoadGeneration) {
+        outlinePageLoading = false;
+        renderOutline();
+        requestAnimationFrame(() => {
+          if (
+            outlineHasMore &&
+            bookmarkWindow.dataset.tab === 'outline'
+          ) {
+            outlineIntersectionObserver?.unobserve(
+              outlineLoadMoreSentinel
+            );
+            outlineIntersectionObserver?.observe(
+              outlineLoadMoreSentinel
+            );
+          }
+        });
+      }
+    }
+  }
+
+  async function jumpToOutlineMessage(item) {
+    let message = findMessageById(item.id);
+
+    if (!message) {
+      let container = findTurnContainerByIds(item.containerIds);
+
+      if (!container) {
+        container = await loadEarlierDomUntilFound(item.containerIds);
+      }
+
+      if (container) {
+        container.scrollIntoView({ behavior: 'instant', block: 'center' });
+        message = await waitForCondition(
+          () => findMessageById(item.id),
+          MESSAGE_MOUNT_TIMEOUT
+        );
+      }
+    }
+
+    const target = message?.closest(TURN_CONTAINER_SELECTOR) || message;
+
+    if (!target) {
+      showToast('Cannot locate this Outline message');
+      return;
+    }
+
+    target.scrollIntoView({ behavior: 'instant', block: 'center' });
   }
 
   async function loadEarlierDomUntilFound(candidateIds) {
@@ -1984,7 +2262,6 @@
   }
 
   function extractReplyQuestion(messageText, replyContent) {
-    const text = String(messageText ?? '').replace(/\r\n?/g, '\n');
     const wantedQuote = String(replyContent ?? '')
       .replace(/\r\n?/g, '\n')
       .split('\n')
@@ -1993,20 +2270,59 @@
       wantedQuote?.replace(/^\s*>\s*/, '')
     );
 
-    if (!text || !normalizedWantedQuote) return '';
+    if (!normalizedWantedQuote) return '';
 
-    const quotePattern = /^[\t ]*>[\t ]*(.*)$/gm;
-    const quotes = [...text.matchAll(quotePattern)];
-    const quoteIndex = quotes.findIndex(match =>
-      normalizeText(match[1]) === normalizedWantedQuote
+    const parsed = parseQuotedUserMessage(messageText);
+    return parsed.sections.find(
+      section => normalizeText(section.quote) === normalizedWantedQuote
+    )?.body || '';
+  }
+
+  function parseQuotedUserMessage(messageText) {
+    const text = String(messageText ?? '').replace(/\r\n?/g, '\n');
+    const quotes = [...text.matchAll(/^[\t ]*>[\t ]*(.*)$/gm)];
+
+    if (!quotes.length) {
+      return { preamble: text.trim(), sections: [] };
+    }
+
+    return {
+      preamble: text.slice(0, quotes[0].index).trim(),
+      sections: quotes.map((match, index) => {
+        const start = match.index + match[0].length;
+        const end = quotes[index + 1]?.index ?? text.length;
+        return {
+          quote: match[1].trim(),
+          body: text.slice(start, end).trim(),
+        };
+      }),
+    };
+  }
+
+  function getNaturalUserMessageText(messageText) {
+    const parsed = parseQuotedUserMessage(messageText);
+    const replyParts = parsed.sections.map(section => {
+      const quote = truncateUnicode(
+        getSelectedReplyQuote(section.quote),
+        OUTLINE_QUOTE_LENGTH
+      );
+      const body = normalizeText(section.body);
+
+      if (quote && body) return `${quote} → ${body}`;
+      return quote || body;
+    }).filter(Boolean);
+    const authoredParts = [parsed.preamble, ...replyParts].filter(Boolean);
+
+    return normalizeText(
+      authoredParts.length ? authoredParts.join(' · ') : messageText
     );
+  }
 
-    if (quoteIndex === -1) return '';
+  function getSelectedReplyQuote(quoteText) {
+    const quote = normalizeText(quoteText);
+    const selected = /→\s*([\s\S]*?)\s*←/.exec(quote)?.[1];
 
-    const start = quotes[quoteIndex].index + quotes[quoteIndex][0].length;
-    const end = quotes[quoteIndex + 1]?.index ?? text.length;
-
-    return text.slice(start, end).trim();
+    return normalizeText(selected || quote);
   }
 
   function clearReplyTurnMonitors() {
@@ -3464,14 +3780,31 @@
     const header = document.createElement('div');
     header.className = 'tm-bookmark-header';
 
-    const title = document.createElement('div');
-    title.className = 'tm-bookmark-title';
-    title.textContent = 'Bookmarks';
-    title.title = 'Right-click: cloud sync / export / import';
-    title.addEventListener('contextmenu', event => {
+    const tabs = document.createElement('div');
+    tabs.className = 'tm-bookmark-tabs';
+
+    bookmarkTabButton = document.createElement('button');
+    bookmarkTabButton.type = 'button';
+    bookmarkTabButton.className = 'tm-bookmark-tab';
+    bookmarkTabButton.textContent = 'Bookmarks';
+    bookmarkTabButton.title = 'Right-click: cloud sync / export / import';
+    bookmarkTabButton.addEventListener('click', () => {
+      setBookmarkWindowTab('bookmarks', true);
+    });
+    bookmarkTabButton.addEventListener('contextmenu', event => {
       event.preventDefault();
       showCloudMenu(event.clientX, event.clientY);
     });
+
+    outlineTabButton = document.createElement('button');
+    outlineTabButton.type = 'button';
+    outlineTabButton.className = 'tm-bookmark-tab';
+    outlineTabButton.textContent = 'Outline';
+    outlineTabButton.addEventListener('click', () => {
+      setBookmarkWindowTab('outline', true);
+    });
+
+    tabs.append(bookmarkTabButton, outlineTabButton);
 
     const controls = document.createElement('div');
     controls.className = 'tm-bookmark-controls';
@@ -3512,10 +3845,13 @@
     });
 
     controls.append(collapseButton);
-    header.append(title, controls);
+    header.append(tabs, controls);
 
     const body = document.createElement('div');
     body.className = 'tm-bookmark-body';
+
+    bookmarkPanel = document.createElement('div');
+    bookmarkPanel.className = 'tm-bookmark-panel';
 
     bookmarkList = document.createElement('div');
     bookmarkList.className = 'tm-bookmark-list';
@@ -3524,13 +3860,75 @@
     emptyMessage.className = 'tm-bookmark-empty';
     emptyMessage.textContent = 'No Bookmark';
 
-    body.append(emptyMessage, bookmarkList);
+    bookmarkPanel.append(emptyMessage, bookmarkList);
+
+    outlinePanel = document.createElement('div');
+    outlinePanel.className = 'tm-bookmark-panel';
+
+    outlineList = document.createElement('div');
+    outlineList.className = 'tm-outline-list';
+
+    outlineEmptyMessage = document.createElement('div');
+    outlineEmptyMessage.className = 'tm-bookmark-empty';
+    outlineEmptyMessage.textContent = 'Open Outline to load messages';
+
+    outlineLoadMoreSentinel = document.createElement('div');
+    outlineLoadMoreSentinel.className = 'tm-outline-load-more-sentinel';
+    outlineLoadMoreSentinel.setAttribute('aria-hidden', 'true');
+
+    outlinePanel.append(
+      outlineEmptyMessage,
+      outlineList,
+      outlineLoadMoreSentinel
+    );
+
+    body.append(bookmarkPanel, outlinePanel);
     bookmarkWindow.append(header, body);
 
     enableWindowDragging(bookmarkWindow, header);
 
     document.documentElement.appendChild(bookmarkWindow);
+    initializeOutlineIntersectionObserver(body);
+    setBookmarkWindowTab('bookmarks');
     setWindowCollapsed(true);
+  }
+
+  function setBookmarkWindowTab(tab, expand = false) {
+    const nextTab = tab === 'outline' ? 'outline' : 'bookmarks';
+
+    bookmarkWindow.dataset.tab = nextTab;
+    bookmarkPanel.hidden = nextTab !== 'bookmarks';
+    outlinePanel.hidden = nextTab !== 'outline';
+    bookmarkTabButton.classList.toggle(
+      'tm-bookmark-tab-active',
+      nextTab === 'bookmarks'
+    );
+    outlineTabButton.classList.toggle(
+      'tm-bookmark-tab-active',
+      nextTab === 'outline'
+    );
+
+    if (expand) setWindowCollapsed(false);
+
+    if (nextTab === 'outline') {
+      void ensureOutlineLoaded();
+    }
+  }
+
+  function initializeOutlineIntersectionObserver(scrollRoot) {
+    outlineIntersectionObserver?.disconnect();
+    outlineIntersectionObserver = new IntersectionObserver(entries => {
+      if (
+        entries.some(entry => entry.isIntersecting) &&
+        bookmarkWindow.dataset.tab === 'outline'
+      ) {
+        void loadNextOutlinePage();
+      }
+    }, {
+      root: scrollRoot,
+      rootMargin: '0px 0px 120px',
+    });
+    outlineIntersectionObserver.observe(outlineLoadMoreSentinel);
   }
 
   function renderBookmarks() {
@@ -3618,6 +4016,58 @@
         void copyBookmarkLink(bookmark, 'mark');
       });
       bookmarkList.appendChild(item);
+    }
+  }
+
+  function renderOutline(statusMessage) {
+    if (
+      !outlineList ||
+      !outlineEmptyMessage ||
+      !outlineLoadMoreSentinel
+    ) {
+      return;
+    }
+    if (statusMessage !== undefined) {
+      outlineStatusMessage = statusMessage;
+    }
+
+    outlineList.replaceChildren();
+    const items = [...outlineMessages.values()].sort(
+      (left, right) => right.createTime - left.createTime
+    );
+
+    outlineEmptyMessage.style.display = items.length ? 'none' : 'block';
+    outlineEmptyMessage.textContent =
+      outlineStatusMessage || 'No user messages';
+    outlineLoadMoreSentinel.hidden =
+      !outlineHasMore || !outlineLoadedConversationId;
+
+    for (const item of items) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'tm-outline-item';
+      button.title = item.displayText || item.text;
+
+      const text = document.createElement('div');
+      text.className = 'tm-outline-item-text';
+      text.textContent = truncateUnicode(
+        item.displayText || item.text,
+        OUTLINE_PREVIEW_LENGTH
+      );
+
+      const meta = document.createElement('div');
+      meta.className = 'tm-outline-item-meta';
+      meta.textContent = formatDate(item.createTime * 1000);
+
+      button.append(text, meta);
+      button.addEventListener('click', () => {
+        void jumpToOutlineMessage(item);
+      });
+      outlineList.appendChild(button);
+    }
+
+    if (outlineTabButton && outlineLoadedConversationId) {
+      outlineTabButton.textContent = `Outline ${items.length}`;
     }
   }
 
@@ -4149,6 +4599,16 @@
       hideBookmarkButton();
       clearCurrentHighlight();
       resetPersistentHighlights();
+      outlineLoadGeneration++;
+      outlineLoadingPromise = null;
+      outlineLoadedConversationId = '';
+      outlineStatusMessage = '';
+      outlineMessages.clear();
+      outlineLoadedPageCount = 0;
+      outlineHasMore = false;
+      outlinePageLoading = false;
+      if (outlineTabButton) outlineTabButton.textContent = 'Outline';
+      setBookmarkWindowTab('bookmarks');
       currentUrlKey = nextUrlKey;
       void refreshBookmarks(currentUrlKey);
     });
@@ -4178,6 +4638,14 @@
     }
 
     return `${normalized.slice(0, maxLength)}…`;
+  }
+
+  function truncateUnicode(text, maxLength) {
+    const characters = Array.from(normalizeText(text));
+
+    return characters.length <= maxLength
+      ? characters.join('')
+      : `${characters.slice(0, Math.max(0, maxLength - 1)).join('')}…`;
   }
 
   function formatDate(timestamp) {
@@ -4330,13 +4798,34 @@
         border-bottom: 0;
       }
 
-      .tm-bookmark-title {
+      .tm-bookmark-tabs {
+        display: flex;
+        min-width: 0;
+        align-items: center;
+        gap: 3px;
+      }
+
+      .tm-bookmark-tab {
+        all: unset;
         overflow: hidden;
-        font-size: 14px;
-        font-weight: 650;
+        padding: 5px 8px;
+        border-radius: 7px;
+        color: rgba(60, 60, 67, 0.62);
+        font-size: 13px;
+        font-weight: 600;
         line-height: 1.2;
         text-overflow: ellipsis;
         white-space: nowrap;
+        cursor: pointer;
+      }
+
+      .tm-bookmark-tab:hover {
+        background: rgba(127, 127, 127, 0.1);
+      }
+
+      .tm-bookmark-tab.tm-bookmark-tab-active {
+        background: rgba(37, 99, 235, 0.12);
+        color: rgb(37, 99, 235);
       }
 
       .tm-bookmark-controls {
@@ -4368,7 +4857,12 @@
         overscroll-behavior: contain;
       }
 
-      .tm-bookmark-list {
+      .tm-bookmark-panel[hidden] {
+        display: none;
+      }
+
+      .tm-bookmark-list,
+      .tm-outline-list {
         display: flex;
         flex-direction: column;
         padding: 6px;
@@ -4390,6 +4884,47 @@
 
       .tm-bookmark-item:hover {
         background: rgba(127, 127, 127, 0.1);
+      }
+
+      .tm-outline-item {
+        all: unset;
+        display: block;
+        box-sizing: border-box;
+        padding: 9px;
+        border-radius: 8px;
+        cursor: pointer;
+      }
+
+      .tm-outline-item:hover {
+        background: rgba(127, 127, 127, 0.1);
+      }
+
+      .tm-outline-item-text {
+        display: -webkit-box;
+        overflow: hidden;
+        color: inherit;
+        font-size: 13px;
+        font-weight: 500;
+        line-height: 1.42;
+        overflow-wrap: anywhere;
+        -webkit-box-orient: vertical;
+        -webkit-line-clamp: 3;
+      }
+
+      .tm-outline-item-meta {
+        margin-top: 4px;
+        color: rgba(60, 60, 67, 0.55);
+        font-size: 10px;
+        line-height: 1.2;
+      }
+
+      .tm-outline-load-more-sentinel {
+        height: 1px;
+        pointer-events: none;
+      }
+
+      .tm-outline-load-more-sentinel[hidden] {
+        display: none;
       }
 
       .tm-bookmark-jump {
@@ -4580,13 +5115,25 @@
 
         .tm-bookmark-empty,
         .tm-bookmark-item-meta,
+        .tm-outline-item-meta,
         .tm-bookmark-delete {
           color: rgba(235, 235, 245, 0.55);
         }
 
         .tm-bookmark-item:hover,
+        .tm-outline-item:hover,
+        .tm-bookmark-tab:hover,
         .tm-bookmark-icon-button:hover {
           background: rgba(255, 255, 255, 0.08);
+        }
+
+        .tm-bookmark-tab {
+          color: rgba(235, 235, 245, 0.6);
+        }
+
+        .tm-bookmark-tab.tm-bookmark-tab-active {
+          background: rgba(96, 165, 250, 0.16);
+          color: rgb(147, 197, 253);
         }
 
         .tm-bookmark-delete:hover {
