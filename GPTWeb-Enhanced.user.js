@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Web Enhanced: Copy & Bookmark
 // @namespace    https://831.moe/
-// @version      1.5.2
+// @version      1.6.4
 // @description  Copy selected text as Markdown, bookmark selections, and jump to them later. Works on ChatGPT Web.
 // @author       cgluWxh
 // @match        https://chat.openai.com/*
@@ -92,6 +92,20 @@
         // Outline updates are best-effort and must not affect the request.
       }
 
+      void Promise.resolve(responsePromise).then(response => {
+        try {
+          const url = new URL(response.url, location.origin);
+          if (url.origin !== location.origin ||
+              !/^\/backend-api\/conversations?\//.test(url.pathname) ||
+              !/json/i.test(response.headers.get('content-type') || '')) return;
+          const conversationId = decodeURIComponent(url.pathname.split('/')[2]);
+          void response.clone().json().then(payload => {
+            ingestConversationPayload(conversationId, payload, url.searchParams.has('before'));
+          }).catch(() => {});
+        } catch {
+          // Response observation must not affect the page's fetch.
+        }
+      }).catch(() => {});
       return responsePromise;
     };
 
@@ -164,13 +178,7 @@
         const conversationId =
           payload.conversation_id || getConversationId();
 
-        if (
-          !conversationId ||
-          conversationId !== outlineLoadedConversationId ||
-          conversationId !== getConversationId()
-        ) {
-          return;
-        }
+        if (!conversationId || conversationId !== getConversationId()) return;
 
         const response = await responsePromise;
         if (!response?.ok) return;
@@ -179,7 +187,7 @@
           ? payload.messages
           : [];
         indexConversationMessages(conversationId, messages);
-        upsertOutlineMessages(conversationId, messages);
+        upsertOutlineMessages(conversationId, messages, false, false);
       })
       .catch(error => {
         console.debug('[Text Bookmarks] Outline request ignored:', error);
@@ -190,7 +198,7 @@
     const body = init?.body;
 
     if (typeof body === 'string') {
-      return JSON.parse(body);
+      try { return JSON.parse(body); } catch { return null; }
     }
 
     if (body && typeof body === 'object' && !(body instanceof ReadableStream)) {
@@ -198,19 +206,34 @@
     }
 
     if (typeof input?.clone === 'function') {
-      return JSON.parse(await input.clone().text());
+      try { return JSON.parse(await input.clone().text()); } catch { return null; }
     }
 
     return null;
   }
 
-  const SCROLL_ROOT_SELECTOR = 'div[data-scroll-root]';
+  // Content roots are not necessarily the elements that actually scroll.
+  const SCROLL_ROOT_SELECTOR = [
+    '[data-scroll-root]', '[data-app-action-timeline-scroll]',
+    '.thread-scroll-container', '[data-conversation-transcript]',
+    '[data-web-mobile-conversation]', '[data-mobile-thread-content]',
+    'main', '[role="main"]',
+  ].join(',');
   const STORAGE_PREFIX = 'tm-text-bookmarks:';
   const DATA_VERSION_KEY = `${STORAGE_PREFIX}data-version`;
   const DATA_VERSION = 2;
-  const MESSAGE_SELECTOR = '[data-message-id]';
-  const TURN_CONTAINER_SELECTOR =
-    'div[data-turn-id-container]:not([data-turn-id-container="client-created-root"])';
+  const MESSAGE_SELECTOR = [
+    '[data-message-id]', '[data-chatgpt-search-message-ids]',
+    '[data-message-author-role]', '[data-chatgpt-search-unit-key]',
+    '[class~="group/user-message"]', '[data-turn="user"]',
+    '[data-turn="assistant"]', '[data-turn-key]', '[data-content-search-turn-key]',
+  ].join(',');
+  const TURN_CONTAINER_SELECTOR = [
+    '[data-turn-id-container]:not([data-turn-id-container="client-created-root"])',
+    '[data-testid^="conversation-turn-"]', '[data-turn-key]',
+    '[data-content-search-turn-key]', '[data-turn="user"]',
+    '[data-turn="assistant"]',
+  ].join(',');
   const CONVERSATION_PAGE_SIZE = 10;
   const MAX_CONVERSATION_PAGES = 50;
   const DOM_PAGE_LOAD_TIMEOUT = 5000;
@@ -287,8 +310,34 @@
   let outlineIntersectionObserver = null;
   let consumedBookmarkDeepLink = '';
   let activeBookmarkDeepLink = '';
+  let sessionAuthPromise = null;
+  let navigationConversationId = getConversationId();
+  let navigationUrl = location.href;
+  let navigationGeneration = 0;
+  let outlineActiveId = '';
+  let outlineActiveFrame = null;
+  let outlineScrollHost = null;
+  let outlineManualActiveUntil = 0;
+  let outlineActiveTimer = null;
+  let outlineJumpSequence = 0;
+  let outlineMessageOrder = [];
+  let outlineOrderConversationId = '';
+  let outlineApiReady = false;
+  let outlineDomTimer = null;
+  let outlineDomRoot = null;
+  let outlineDomSequence = 0;
+  const outlineDomIds = new WeakMap();
 
-  init();
+  if (document.body) {
+    init();
+  } else {
+    const bodyObserver = new MutationObserver(() => {
+      if (!document.body) return;
+      bodyObserver.disconnect();
+      init();
+    });
+    bodyObserver.observe(document, { childList: true, subtree: true });
+  }
 
   function init() {
     injectStyles();
@@ -304,9 +353,13 @@
     document.addEventListener('keyup', handleKeyboardSelection, true);
     document.addEventListener('mousedown', handleDocumentMouseDown, true);
     document.addEventListener('selectionchange', handleSelectionChange);
-    // document.addEventListener('copy', handleGlobalCopy, true);
     installUrlChangeListener();
     initializePersistentHighlights();
+    document.addEventListener('scroll', event => {
+      if (event.target.closest?.('#tm-bookmark-window')) return;
+      queueOutlineActiveUpdate();
+    }, { passive: true, capture: true });
+    window.addEventListener('resize', queueOutlineActiveUpdate, { passive: true });
 
     renderBookmarks();
     syncWindowCollapsedAfterUrlSettles();
@@ -458,13 +511,28 @@
     }
     const client = getCloudClient();
     const state = crypto.randomUUID();
-    const engineOrigin = new URL(CLOUD_BASE_URL).origin;
+    let engineOrigin;
+    try {
+      engineOrigin = new URL(CLOUD_BASE_URL).origin;
+    } catch {
+      showToast('Invalid cloud service URL');
+      return;
+    }
     // 回调落在引擎自带的固定中继页（全局窄放行），页面把 code/state 经
     // postMessage 交回主窗口；主窗口再用 GM 运输层做 exchange，避免被
     // ChatGPT SPA 清参、也绕开页面 CORS/混合内容。
     const callbackUrl = `${engineOrigin}/console/sso-callback.html`;
-    const ssoUrl = client.auth.buildSsoLoginUrl(callbackUrl, state);
-    const popup = window.open(ssoUrl, 'moengine-sso', 'width=460,height=640');
+    let ssoUrl;
+    try {
+      ssoUrl = new URL(client.auth.buildSsoLoginUrl(callbackUrl, state));
+      if (ssoUrl.origin !== engineOrigin || ssoUrl.protocol !== 'https:') {
+        throw new Error('Untrusted SSO origin');
+      }
+    } catch {
+      showToast('Invalid SSO login URL');
+      return;
+    }
+    const popup = window.open(ssoUrl.href, 'moengine-sso', 'width=460,height=640');
 
     if (!popup) {
       showToast('Popup blocked: allow popups for SSO login');
@@ -879,43 +947,6 @@
     hideBookmarkButton();
   }
 
-  function handleGlobalCopy(event) {
-    const selection = window.getSelection();
-
-    if (
-      !selection ||
-      selection.rangeCount === 0 ||
-      selection.isCollapsed
-    ) {
-      return;
-    }
-
-    const range = selection.getRangeAt(0);
-    const scrollRoot = getContainingScrollRoot(range);
-
-    if (
-      !scrollRoot ||
-      !scrollRoot.contains(range.startContainer) ||
-      !scrollRoot.contains(range.endContainer)
-    ) {
-      return;
-    }
-
-    const container = document.createElement('div');
-    container.appendChild(range.cloneContents());
-    const markdown = domSelectionToMarkdown(container, range);
-
-    if (!markdown || !event.clipboardData) {
-      return;
-    }
-
-    event.preventDefault();
-    event.stopImmediatePropagation();
-    event.clipboardData.setData('text/plain', markdown);
-    event.clipboardData.setData('text/markdown', markdown);
-    showToast('Markdown Copied');
-  }
-
   function showBookmarkButtonForCurrentSelection(fallbackX, fallbackY) {
     const selectionInfo = getCurrentSelectionInfo();
 
@@ -1059,11 +1090,11 @@
         Math.min(fullText.length, end + CONTEXT_LENGTH)
       ),
       rootIndex: getScrollRootIndex(scrollRoot),
-      messageId: message?.getAttribute('data-message-id') ?? null,
-      messageRole: message?.getAttribute('data-message-author-role') ?? null,
+      messageId: getMessageId(message),
+      messageRole: getMessageRole(message),
       conversationId: getConversationId(),
       turnContainerId:
-        turnContainer?.getAttribute('data-turn-id-container') ?? null,
+        getContainerId(turnContainer),
       messageStart: messageOffsets?.start ?? null,
       messageEnd: messageOffsets?.end ?? null,
       startPath: getNodePath(scrollRoot, range.startContainer),
@@ -1075,16 +1106,93 @@
 
   function getContainingScrollRoot(range) {
     const startElement = getParentElement(range.startContainer);
-    const endElement = getParentElement(range.endContainer);
-
-    const startRoot = startElement?.closest(SCROLL_ROOT_SELECTOR);
-    const endRoot = endElement?.closest(SCROLL_ROOT_SELECTOR);
-
-    if (!startRoot || startRoot !== endRoot) {
+    const root = getConversationRoot(startElement);
+    if (!root || !root.contains(range.endContainer) ||
+        startElement?.closest('#tm-bookmark-window, #prompt-textarea, [contenteditable="true"]')) {
       return null;
     }
+    // Do not treat selections in the composer/sidebar as message selections.
+    const startMessage = startElement?.closest(MESSAGE_SELECTOR);
+    const endMessage = getParentElement(range.endContainer)?.closest(MESSAGE_SELECTOR);
+    return startMessage && endMessage ? root : null;
+  }
 
-    return startRoot;
+  function getConversationRoot(element = null) {
+    if (element) {
+      if (!isConversationElement(element)) return null;
+      const root = element.closest?.(SCROLL_ROOT_SELECTOR);
+      return isConversationElement(root) ? root : null;
+    }
+    for (const selector of SCROLL_ROOT_SELECTOR.split(',')) {
+      const roots = [...document.querySelectorAll(selector)];
+      const root = roots.find(node => isConversationElement(node) &&
+        node.querySelector(`${MESSAGE_SELECTOR},${TURN_CONTAINER_SELECTOR}`));
+      if (root) return root;
+    }
+    return null;
+  }
+
+  function isConversationElement(element) {
+    if (!element?.isConnected || element.nodeType !== Node.ELEMENT_NODE ||
+        element.closest('[data-app-shell-active-page="false"], [hidden], [aria-hidden="true"], #tm-bookmark-window')) {
+      return false;
+    }
+    // SPA navigation retains previous transcripts in connected but hidden
+    // workspaces. Checking only the message's own display misses those trees.
+    for (let current = element; current; current = current.parentElement) {
+      const style = getComputedStyle(current);
+      if (style.display === 'none' || style.visibility === 'hidden' ||
+          style.visibility === 'collapse' || style.contentVisibility === 'hidden') return false;
+    }
+    return true;
+  }
+
+  function getMessageId(element) {
+    if (!element) return null;
+    const selector = '[data-message-id], [data-chatgpt-search-message-ids]';
+    const node = element.matches?.(selector) ? element :
+      element.querySelector?.(selector) || element.closest?.(selector);
+    const ids = node?.getAttribute('data-message-id') ||
+      node?.getAttribute('data-chatgpt-search-message-ids');
+    if (ids) return ids.trim().split(/[\s,]+/)[0];
+    return getContainerId(element.closest?.(TURN_CONTAINER_SELECTOR));
+  }
+
+  function getMessageRole(element) {
+    const node = element?.closest?.('[data-message-author-role], [data-turn], [data-chatgpt-search-unit-key], [class~="group/user-message"]');
+    return node?.getAttribute('data-message-author-role') ||
+      node?.getAttribute('data-turn') ||
+      node?.getAttribute('data-chatgpt-search-unit-key')?.split(':').at(-1) ||
+      (node?.matches('[class~="group/user-message"]') ? 'user' : null);
+  }
+
+  function getContainerId(element) {
+    return element?.getAttribute('data-turn-id-container') ||
+      element?.getAttribute('data-turn-key') ||
+      element?.getAttribute('data-content-search-turn-key') ||
+      element?.getAttribute('data-message-id') || null;
+  }
+
+  function getMessageElements(root = getConversationRoot()) {
+    if (!root) return [];
+    const nodes = [
+      ...(root.matches?.(MESSAGE_SELECTOR) ? [root] : []),
+      ...root.querySelectorAll(MESSAGE_SELECTOR),
+    ].filter(isConversationElement);
+    // Multiple attributes can describe the same message at different depths.
+    return nodes.filter(node => !nodes.some(other => other !== node && node.contains(other)));
+  }
+
+  function getScrollHost(element) {
+    const activeElement = isConversationElement(element) ? element : getConversationRoot();
+    return findScrollableAncestor(activeElement) || document.scrollingElement || document.documentElement;
+  }
+
+  function getScrollBounds(host) {
+    const distance = Math.max(0, host.scrollHeight - host.clientHeight);
+    return getComputedStyle(host).flexDirection === 'column-reverse'
+      ? { minimum: -distance, maximum: 0 }
+      : { minimum: 0, maximum: distance };
   }
 
   function getIntersectedKatexElements(root, range) {
@@ -1380,6 +1488,7 @@
    */
 
   async function jumpToBookmark(bookmark) {
+    const generation = navigationGeneration;
     if (performBookmarkJump(bookmark, false)) {
       void enrichBookmarkLocators(bookmark);
       return;
@@ -1390,6 +1499,7 @@
     try {
       const mounted = await ensureLocatorMounted(bookmark, 'target');
       if (mounted) await wait(100);
+      if (generation !== navigationGeneration) return;
       if (performBookmarkJump(bookmark, false)) {
         return;
       }
@@ -1432,19 +1542,21 @@
 
     const targetElement = getParentElement(range.startContainer);
 
-    if (!targetElement) {
-      showToast('Cannot locate the target element, the page content may have changed');
+    if (!isConversationElement(targetElement) || !scrollRoot.contains(targetElement)) {
+      if (showFailure) showToast('Cannot locate the target element in the active conversation');
       return false;
     }
 
+    if (!scrollRangeToCenter(scrollRoot, range)) return false;
     backfillMountedLocator(bookmark, 'target', targetElement);
-    scrollRangeToCenter(scrollRoot, range);
     highlightRange(range);
 
     // ChatGPT may virtualize or re-render messages in response to the first
     // scroll. In the next macrotask, resolve both the root and Range again
     // instead of reusing DOM nodes that may already be detached.
+    const generation = navigationGeneration;
     setTimeout(() => {
+      if (generation !== navigationGeneration) return;
       const freshScrollRoot = resolveScrollRoot(bookmark);
 
       if (!freshScrollRoot) {
@@ -1467,6 +1579,7 @@
   }
 
   async function jumpToReply(bookmark) {
+    const generation = navigationGeneration;
     const replyContent = normalizeText(bookmark.replyContent);
 
     if (!replyContent) {
@@ -1484,6 +1597,7 @@
     try {
       const mounted = await ensureLocatorMounted(bookmark, 'reply');
       if (mounted) await wait(100);
+      if (generation !== navigationGeneration) return;
       if (performReplyJump(bookmark, document, false)) return;
 
       discardInvalidTurnID(bookmark, 'replyTurnID');
@@ -1523,27 +1637,17 @@
       targetRange,
     } = match;
 
+    if (!isConversationElement(targetMessage)) return false;
+    const scrollRoot = getConversationRoot(targetMessage);
+    if (!scrollRoot || !scrollRangeToCenter(scrollRoot, targetRange)) return false;
     backfillMountedLocator(bookmark, 'reply', targetMessage);
-
-    const scrollRoot =
-      targetMessage.closest(SCROLL_ROOT_SELECTOR) ||
-      resolveScrollRoot(bookmark);
-
-    if (scrollRoot) {
-      scrollRangeToCenter(scrollRoot, targetRange);
-    } else {
-      targetMessage.scrollIntoView({
-        behavior: 'instant',
-        block: 'center',
-      });
-    }
-
     highlightRange(targetRange);
     return true;
   }
 
   async function ensureLocatorMounted(bookmark, kind) {
     const fields = getLocatorFields(kind);
+    const generation = navigationGeneration;
     const existingMessage = findMessageById(bookmark[fields.messageId]);
 
     if (existingMessage) {
@@ -1561,6 +1665,15 @@
     }
 
     await resolveBookmarkApiLocator(bookmark, kind);
+    if (generation !== navigationGeneration) return false;
+    const sought = await seekMessage(bookmark[fields.messageId],
+      kind === 'reply' ? bookmark.replyContent : bookmark.text,
+      kind === 'reply' ? 'user' : bookmark.messageRole);
+    if (generation !== navigationGeneration) return false;
+    if (sought) {
+      backfillMountedLocator(bookmark, kind, sought);
+      return true;
+    }
     candidates = getBookmarkContainerIds(bookmark, kind);
     container = findTurnContainerByIds(candidates);
 
@@ -1573,7 +1686,7 @@
     }
 
     bookmark[fields.containerId] =
-      container.getAttribute('data-turn-id-container');
+      getContainerId(container);
     void saveBookmarks();
     container.scrollIntoView({ behavior: 'instant', block: 'center' });
 
@@ -1705,6 +1818,8 @@
         exhausted: false,
         loading: null,
         pages: [],
+        fullLoaded: false,
+        fullLoading: null,
       };
       conversationApiCache.set(conversationId, cache);
     }
@@ -1716,13 +1831,95 @@
     const cache = getConversationCache(conversationId);
 
     for (const message of messages) {
-      if (!message?.id || cache.messageIds.has(message.id)) continue;
-      cache.messageIds.add(message.id);
-      cache.messages.push(message);
+      if (!message?.id) continue;
+      if (cache.messageIds.has(message.id)) {
+        const index = cache.messages.findIndex(item => item.id === message.id);
+        if (index !== -1) cache.messages[index] = message;
+      } else {
+        cache.messageIds.add(message.id);
+        cache.messages.push(message);
+      }
     }
   }
 
+  function extractConversationMessages(payload) {
+    if (payload?.mapping && typeof payload.mapping === 'object') {
+      const chain = [];
+      const visited = new Set();
+      let id = payload.current_node || payload.currentNode;
+      while (id && payload.mapping[id] && !visited.has(id)) {
+        visited.add(id);
+        const node = payload.mapping[id];
+        if (node.message) chain.push(node.message);
+        id = node.parent;
+      }
+      return chain.reverse().filter(message =>
+        !message.metadata?.is_visually_hidden_from_conversation &&
+        (!message.recipient || message.recipient === 'all'));
+    }
+    return Array.isArray(payload?.messages) ? payload.messages : [];
+  }
+
+  function ingestConversationPayload(conversationId, payload, olderPage = false) {
+    if (!conversationId) return [];
+    const complete = Boolean(payload?.mapping && (payload.current_node || payload.currentNode));
+    if (!complete && !Array.isArray(payload?.messages)) return [];
+    const messages = extractConversationMessages(payload);
+    const cache = getConversationCache(conversationId);
+    if (complete) {
+      cache.messages = [];
+      cache.messageIds.clear();
+      cache.fullLoaded = true;
+      cache.exhausted = true;
+      cache.nextBefore = null;
+      if (conversationId === outlineLoadedConversationId) {
+        outlineMessages.clear();
+        outlineHasMore = false;
+      }
+    }
+    indexConversationMessages(conversationId, messages);
+    if (conversationId === getConversationId()) {
+      upsertOutlineMessages(conversationId, messages, olderPage);
+    }
+    return messages;
+  }
+
+  async function fetchFullConversation(conversationId) {
+    const cache = getConversationCache(conversationId);
+    if (cache.fullLoaded) return cache.messages;
+    if (!cache.fullLoading) {
+      cache.fullLoading = (async () => {
+        const session = await waitForChatGptRequestAuth();
+        const response = await fetch(`/backend-api/conversation/${encodeURIComponent(conversationId)}`, {
+          credentials: 'include',
+          headers: {
+            Accept: 'application/json',
+            ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}),
+            ...(session.accountId ? { 'chatgpt-account-id': session.accountId } : {}),
+          },
+        });
+        if (response.status === 401 || response.status === 403) interceptedChatGptAuth.token = '';
+        if (!response.ok) throw new Error(`Conversation API returned ${response.status}`);
+        const payload = await response.json();
+        if (!payload?.mapping || !(payload.current_node || payload.currentNode)) {
+          throw new Error('Full conversation response unavailable');
+        }
+        return ingestConversationPayload(conversationId, payload);
+      })().finally(() => { cache.fullLoading = null; });
+    }
+    return cache.fullLoading;
+  }
+
   async function fetchNextConversationPage(conversationId, cache) {
+    if (!cache.initialized && !cache.fullLoaded) {
+      try {
+        await fetchFullConversation(conversationId);
+        cache.initialized = true;
+        return;
+      } catch {
+        // Some deployments still use the paginated conversations endpoint.
+      }
+    }
     const base = `/backend-api/conversations/${encodeURIComponent(
       conversationId
     )}`;
@@ -1770,6 +1967,14 @@
   }
 
   async function fetchOutlineConversationPage(conversationId, before) {
+    if (!before) {
+      try {
+        const messages = await fetchFullConversation(conversationId);
+        return { messages, nextBefore: null, hasPreviousPage: false };
+      } catch {
+        // Keep the legacy pagination path available.
+      }
+    }
     const historicalKey = before
       ? `${conversationId}:${before}`
       : '';
@@ -1811,7 +2016,8 @@
     }
 
     const data = await response.json();
-    const messages = Array.isArray(data.messages) ? data.messages : [];
+    if (!Array.isArray(data.messages)) throw new Error('Unsupported Outline API response');
+    const messages = data.messages;
     const page = {
       messages,
       nextBefore: data.page_info?.start_cursor || null,
@@ -1832,13 +2038,28 @@
   }
 
   async function waitForChatGptRequestAuth(timeout = 3000) {
-    const deadline = Date.now() + timeout;
-
-    while (!interceptedChatGptAuth.token && Date.now() < deadline) {
-      await wait(50);
+    if (interceptedChatGptAuth.token) return interceptedChatGptAuth;
+    if (!sessionAuthPromise) {
+      sessionAuthPromise = (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeout);
+        try {
+          const response = await fetch('/api/auth/session', {
+            credentials: 'include', signal: controller.signal,
+          });
+          if (response.ok) {
+            const session = await response.json();
+            if (session.accessToken) interceptedChatGptAuth.token = session.accessToken;
+          }
+        } catch {
+          // DOM features remain available when session access is unavailable.
+        } finally {
+          clearTimeout(timer);
+        }
+        return interceptedChatGptAuth;
+      })().finally(() => { sessionAuthPromise = null; });
     }
-
-    return interceptedChatGptAuth;
+    return sessionAuthPromise;
   }
 
   function apiMessageMatchesText(message, text, role) {
@@ -1905,10 +2126,66 @@
       .join('\n');
   }
 
-  function upsertOutlineMessages(conversationId, messages) {
+  // Oldest -> newest. Missing timestamps must never become a sort key of 0.
+  function mergeOutlineMessageOrder(ids, { complete = false, olderPage = false } = {}) {
+    const conversationId = getConversationId();
+    if (outlineOrderConversationId !== conversationId) {
+      outlineOrderConversationId = conversationId;
+      outlineMessageOrder = [];
+    }
+    outlineMessageOrder = outlineMessageOrder.filter(id => outlineMessages.has(id));
+    const incoming = [...new Set(ids)].filter(id => outlineMessages.has(id));
+    if (complete) {
+      const known = new Set(incoming);
+      outlineMessageOrder = incoming.concat(outlineMessageOrder.filter(id => !known.has(id)));
+      return;
+    }
+    for (const [index, id] of incoming.entries()) {
+      if (outlineMessageOrder.includes(id)) continue;
+      const nextId = incoming.slice(index + 1).find(key => outlineMessageOrder.includes(key));
+      const previousId = incoming.slice(0, index).reverse().find(key => outlineMessageOrder.includes(key));
+      if (nextId) {
+        outlineMessageOrder.splice(outlineMessageOrder.indexOf(nextId), 0, id);
+      } else if (previousId) {
+        outlineMessageOrder.splice(outlineMessageOrder.indexOf(previousId) + 1, 0, id);
+      } else {
+        const time = outlineMessages.get(id)?.createTime;
+        const laterIndex = time > 0 ? outlineMessageOrder.findIndex(key => {
+          const otherTime = outlineMessages.get(key)?.createTime;
+          return otherTime > 0 && otherTime > time;
+        }) : -1;
+        if (laterIndex >= 0) outlineMessageOrder.splice(laterIndex, 0, id);
+        else if (olderPage) outlineMessageOrder.unshift(id);
+        else outlineMessageOrder.push(id);
+      }
+    }
+  }
+
+  function getOutlineItemsNewestFirst() {
+    // Prune removed branches, then include any not-yet-ranked entries.
+    mergeOutlineMessageOrder([]);
+    const known = new Set(outlineMessageOrder);
+    for (const id of outlineMessages.keys()) {
+      if (!known.has(id)) outlineMessageOrder.push(id);
+    }
+    return outlineMessageOrder.slice().reverse().map(id => outlineMessages.get(id));
+  }
+
+  function upsertOutlineMessages(conversationId, messages, olderPage = false, snapshotReady = true) {
     if (conversationId !== outlineLoadedConversationId) return;
 
     const cache = conversationApiCache.get(conversationId);
+    if (snapshotReady) {
+      outlineApiReady = true;
+      clearTimeout(outlineDomTimer);
+      outlineDomTimer = null;
+      outlineDomRoot = null;
+      // A real API snapshot replaces temporary DOM-only records. Outgoing
+      // request messages alone are not a snapshot and must not end fallback.
+      for (const [id, item] of outlineMessages) {
+        if (item.source === 'dom') outlineMessages.delete(id);
+      }
+    }
 
     for (const message of messages) {
       if (!message?.id || message.author?.role !== 'user') continue;
@@ -1928,9 +2205,10 @@
       const previous = outlineMessages.get(message.id);
 
       outlineMessages.set(message.id, {
+        source: 'api',
         id: message.id,
         conversationId,
-        createTime: Number(message.create_time) || Date.now() / 1000,
+        createTime: Number(message.create_time) || previous?.createTime || 0,
         text,
         displayText: getNaturalUserMessageText(text),
         turnExchangeId: exchangeId,
@@ -1942,8 +2220,170 @@
       });
     }
 
+    if (cache?.fullLoaded) {
+      // The mapping/current_node chain is authoritative, even with no times.
+      mergeOutlineMessageOrder(cache.messages
+        .filter(message => message.author?.role === 'user')
+        .map(message => message.id), { complete: true });
+    } else {
+      const users = messages.filter(message => message.author?.role === 'user');
+      const allHaveTimes = users.every(message => Number(message.create_time) > 0);
+      if (allHaveTimes) users.sort((left, right) => Number(left.create_time) - Number(right.create_time));
+      mergeOutlineMessageOrder(users.map(message => message.id), { olderPage });
+    }
     if (outlineMessages.size) outlineStatusMessage = '';
     renderOutline();
+  }
+
+  function syncOutlineFromDom() {
+    const conversationId = getConversationId();
+    if (outlineApiReady || !conversationId || conversationId !== outlineLoadedConversationId ||
+        bookmarkWindow?.dataset.tab !== 'outline') return;
+    const root = getConversationRoot();
+    if (!root) return;
+    if (outlineDomRoot && outlineDomRoot !== root) {
+      for (const [id, item] of outlineMessages) {
+        if (item.source === 'dom') outlineMessages.delete(id);
+      }
+    }
+    outlineDomRoot = root;
+    const host = getScrollHost(root);
+    const hostTop = host === document.scrollingElement ? 0 : host.getBoundingClientRect().top;
+    const textSelector = '[data-user-message-bubble], .user-message-bubble-color, ' +
+      '.whitespace-pre-wrap, [data-testid="user-message"], [data-testid="user-message-text"]';
+    for (const node of getMessageElements(root)) {
+      if (getMessageRole(node) !== 'user') continue;
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) continue;
+      const texts = [
+        ...(node.matches(textSelector) ? [node] : []),
+        ...node.querySelectorAll(textSelector),
+      ].filter(isConversationElement).map(getCanonicalRootText);
+      const text = (texts.sort((left, right) => right.length - left.length)[0] ||
+        getCanonicalRootText(node)).trim();
+      if (!text) continue;
+      let id = getMessageId(node);
+      if (!id) {
+        if (!outlineDomIds.has(node)) outlineDomIds.set(node, `dom:${conversationId}:${++outlineDomSequence}`);
+        id = outlineDomIds.get(node);
+      }
+      const previous = outlineMessages.get(id);
+      outlineMessages.set(id, {
+        ...previous, id, conversationId,
+        source: previous?.source === 'api' ? 'api' : 'dom',
+        text: previous?.source === 'api' ? previous.text : text,
+        displayText: previous?.source === 'api' ? previous.displayText : getNaturalUserMessageText(text),
+        createTime: previous?.createTime || 0,
+        containerIds: mergeUniqueIds(previous?.containerIds, [getContainerId(node.closest(TURN_CONTAINER_SELECTOR))]),
+        // Physical content position stays ordered even for column-reverse and
+        // negative scrollTop. Retain it when virtualized nodes are unmounted.
+        domPosition: host.scrollTop + rect.top - hostTop,
+      });
+    }
+    const positioned = [...outlineMessages.values()]
+      .filter(item => Number.isFinite(item.domPosition))
+      .sort((left, right) => left.domPosition - right.domPosition);
+    mergeOutlineMessageOrder(positioned.map(item => item.id), { complete: true });
+    if (outlineMessages.size) outlineStatusMessage = '';
+    bindOutlineScrollHost();
+    renderOutline();
+  }
+
+  function scheduleOutlineDomSync() {
+    if (outlineApiReady || outlineDomTimer !== null || bookmarkWindow?.dataset.tab !== 'outline') return;
+    outlineDomTimer = setTimeout(() => {
+      outlineDomTimer = null;
+      syncOutlineFromDom();
+    }, 120);
+  }
+
+  function bindOutlineScrollHost() {
+    const host = getScrollHost(getConversationRoot());
+    if (host === outlineScrollHost) return;
+    outlineScrollHost?.removeEventListener('scroll', queueOutlineActiveUpdate);
+    outlineScrollHost = host;
+    host.addEventListener('scroll', queueOutlineActiveUpdate, { passive: true });
+  }
+
+  function queueOutlineActiveUpdate() {
+    if (outlineActiveFrame !== null || bookmarkWindow?.dataset.tab !== 'outline') return;
+    outlineActiveFrame = requestAnimationFrame(() => {
+      outlineActiveFrame = null;
+      updateOutlineActiveFromViewport();
+    });
+  }
+
+  function updateOutlineActiveFromViewport() {
+    if (performance.now() < outlineManualActiveUntil || !outlineMessages.size) return;
+    bindOutlineScrollHost();
+    const host = outlineScrollHost;
+    const viewport = host === document.scrollingElement
+      ? { top: 0, height: window.innerHeight }
+      : host.getBoundingClientRect();
+    const referenceY = viewport.top + Math.min(140, Math.max(64, viewport.height * 0.22));
+    const records = conversationApiCache.get(getConversationId())?.messages || [];
+    const items = [...outlineMessages.values()];
+    const anchors = [];
+    // Assistant messages map back to their preceding prompt, so highlighting
+    // still works when virtualization unmounts the prompt above the viewport.
+    const promptByMessageId = new Map();
+    let promptId = '';
+    for (const record of records) {
+      if (record.author?.role === 'user') promptId = record.id;
+      if (promptId) promptByMessageId.set(record.id, promptId);
+    }
+    for (const node of getMessageElements()) {
+      const rect = node.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0 || getComputedStyle(node).visibility === 'hidden') continue;
+      const messageId = getMessageId(node);
+      let id = outlineMessages.has(messageId) ? messageId : promptByMessageId.get(messageId);
+      if (!id && getMessageRole(node) === 'user') {
+        const containerId = getContainerId(node.closest(TURN_CONTAINER_SELECTOR));
+        const matches = items.filter(item => containerId && item.containerIds?.includes(containerId));
+        if (matches.length === 1) id = matches[0].id;
+        else {
+          const text = normalizeText(getCanonicalRootText(node));
+          const textMatches = items.filter(item => normalizeText(item.text) === text);
+          if (textMatches.length === 1) id = textMatches[0].id;
+        }
+      }
+      if (id && outlineMessages.has(id)) anchors.push({ id, top: rect.top });
+    }
+    anchors.sort((left, right) => left.top - right.top);
+    if (!anchors.length) return;
+    let active = anchors[0];
+    for (const anchor of anchors) {
+      if (anchor.top > referenceY) break;
+      active = anchor;
+    }
+    if (outlineActiveId !== active.id) {
+      outlineActiveId = active.id;
+      renderOutlineActiveState(true);
+    }
+  }
+
+  function renderOutlineActiveState(reveal = false) {
+    if (!outlineList) return;
+    let activeButton = null;
+    for (const button of outlineList.querySelectorAll('.tm-outline-item')) {
+      const active = button.dataset.messageId === outlineActiveId;
+      button.classList.toggle('tm-outline-item-active', active);
+      if (active) {
+        button.setAttribute('aria-current', 'location');
+        activeButton = button;
+      } else {
+        button.removeAttribute('aria-current');
+      }
+    }
+    if (!reveal || !activeButton || bookmarkWindow?.dataset.tab !== 'outline' ||
+        bookmarkWindow.dataset.collapsed === 'true') return;
+    // Scroll only the script's list, never the underlying conversation.
+    const listHost = outlineList.closest('.tm-bookmark-body');
+    const viewport = listHost.getBoundingClientRect();
+    const rect = activeButton.getBoundingClientRect();
+    const delta = rect.top < viewport.top ? rect.top - viewport.top :
+      rect.bottom > viewport.bottom ? rect.bottom - viewport.bottom : 0;
+    if (delta) listHost.scrollTo({ top: listHost.scrollTop + delta, behavior: 'instant' });
   }
 
   async function ensureOutlineLoaded() {
@@ -1951,6 +2391,10 @@
 
     if (!conversationId) {
       outlineMessages.clear();
+      outlineApiReady = false;
+      clearTimeout(outlineDomTimer);
+      outlineDomTimer = null;
+      outlineDomRoot = null;
       outlineLoadedConversationId = '';
       outlineNextBefore = null;
       outlineLoadedPageCount = 0;
@@ -1960,15 +2404,23 @@
     }
 
     if (outlineLoadingPromise) return outlineLoadingPromise;
+    if (outlineLoadedConversationId === conversationId && outlineApiReady) {
+      bindOutlineScrollHost();
+      queueOutlineActiveUpdate();
+      return;
+    }
 
     const generation = ++outlineLoadGeneration;
     outlineLoadedConversationId = conversationId;
+    outlineApiReady = false;
+    outlineDomRoot = null;
     outlineMessages.clear();
     outlineNextBefore = null;
     outlineLoadedPageCount = 0;
     outlineHasMore = true;
     outlinePageLoading = false;
     renderOutline('Loading Outline…');
+    syncOutlineFromDom();
 
     outlineLoadingPromise = loadNextOutlinePage(generation, true)
       .finally(() => {
@@ -2021,7 +2473,7 @@
 
       outlineLoadedPageCount++;
       outlineNextBefore = page.nextBefore;
-      upsertOutlineMessages(conversationId, page.messages);
+      upsertOutlineMessages(conversationId, page.messages, Boolean(before));
       outlineHasMore =
         page.hasPreviousPage &&
         outlineLoadedPageCount < MAX_CONVERSATION_PAGES;
@@ -2029,9 +2481,9 @@
     } catch (error) {
       console.error('[Text Bookmarks] Outline page load failed:', error);
       if (generation === outlineLoadGeneration && initial) {
-        renderOutline('Cannot load Outline');
-        outlineLoadedConversationId = '';
         outlineHasMore = false;
+        renderOutline('Cannot load Outline API; using active-page DOM, reopen Outline to retry');
+        syncOutlineFromDom();
       } else if (generation === outlineLoadGeneration) {
         outlineHasMore = false;
         showToast('Cannot load more Outline messages');
@@ -2057,41 +2509,158 @@
     }
   }
 
-  async function jumpToOutlineMessage(item) {
-    let message = findMessageById(item.id);
-
-    if (!message) {
-      let container = findTurnContainerByIds(item.containerIds);
-
-      if (!container) {
-        container = await loadEarlierDomUntilFound(item.containerIds);
-      }
-
-      if (container) {
-        container.scrollIntoView({ behavior: 'instant', block: 'center' });
-        message = await waitForCondition(
-          () => findMessageById(item.id),
-          MESSAGE_MOUNT_TIMEOUT
-        );
-      }
+  function resolveOutlineUserMessage(item, seed = null) {
+    const userSelector = [
+      '[data-message-author-role="user"]', '[data-turn="user"]',
+      '[data-chatgpt-search-unit-key$=":user"]', '[class~="group/user-message"]',
+    ].join(',');
+    const textSelector = '.user-message-bubble-color, .whitespace-pre-wrap, ' +
+      '[data-testid="user-message"], [data-testid="user-message-text"], button .line-clamp-3';
+    const root = getConversationRoot();
+    if (!root) return null;
+    const direct = seed || findMessageById(item.id);
+    const scope = direct?.isConnected
+      ? direct.closest(TURN_CONTAINER_SELECTOR) || direct
+      : findTurnContainerByIds(item.containerIds);
+    const users = [
+      ...(root.matches(userSelector) ? [root] : []),
+      ...root.querySelectorAll(userSelector),
+    ].filter(node => isConversationElement(node) && getMessageRole(node) === 'user');
+    const candidates = [];
+    for (const node of users) {
+      // A turn shell is only a mounting hint; prefer the actual text bubble.
+      const texts = [
+        ...(node.matches(textSelector) ? [node] : []),
+        ...node.querySelectorAll(textSelector),
+      ].filter(text => getMessageRole(text) === 'user');
+      const target = texts.sort((left, right) =>
+        getCanonicalRootText(right).length - getCanonicalRootText(left).length)[0] || node;
+      const rect = target.getBoundingClientRect();
+      const text = normalizeText(getCanonicalRootText(target));
+      if (!text || rect.width <= 0 || rect.height <= 0 ||
+          getComputedStyle(target).visibility === 'hidden' ||
+          target.querySelector('[data-message-author-role="assistant"], [data-turn="assistant"]')) continue;
+      if (candidates.some(candidate => candidate.target === target)) continue;
+      candidates.push({ node, target, text });
     }
-
-    const target = message?.closest(TURN_CONTAINER_SELECTOR) || message;
-
-    if (!target) {
-      showToast('Cannot locate this Outline message');
-      return;
-    }
-
-    target.scrollIntoView({ behavior: 'instant', block: 'center' });
+    const wantedText = normalizeText(item.text);
+    const exact = candidates.filter(candidate => candidate.text === wantedText);
+    const sameId = candidate => getMessageId(candidate.node) === item.id;
+    const inScope = candidate => scope?.contains(candidate.target);
+    // Matching text in the identified turn also handles grouped/aliased IDs.
+    const matched = exact.find(sameId) || exact.find(inScope) ||
+      (!scope && exact.length === 1 ? exact[0] : null) || candidates.find(sameId);
+    return matched?.target || null;
   }
 
-  async function loadEarlierDomUntilFound(candidateIds) {
+  function alignOutlineUserMessage(item) {
+    const target = resolveOutlineUserMessage(item);
+    if (!target) return false;
+    const host = getScrollHost(target);
+    const margin = host === document.scrollingElement ? '72px' : '16px';
+    const original = target.style.getPropertyValue('scroll-margin-top');
+    const priority = target.style.getPropertyPriority('scroll-margin-top');
+    target.style.setProperty('scroll-margin-top', margin, 'important');
+    try {
+      target.scrollIntoView({ behavior: 'instant', block: 'start', inline: 'nearest' });
+    } finally {
+      if (original) target.style.setProperty('scroll-margin-top', original, priority);
+      else target.style.removeProperty('scroll-margin-top');
+    }
+    return true;
+  }
+
+  async function jumpToOutlineMessage(item) {
+    const generation = navigationGeneration;
+    const sequence = ++outlineJumpSequence;
+    const isCurrent = () => generation === navigationGeneration && sequence === outlineJumpSequence;
+    outlineActiveId = item.id;
+    outlineManualActiveUntil = performance.now() + 15000;
+    renderOutlineActiveState();
+    clearTimeout(outlineActiveTimer);
+    let target = resolveOutlineUserMessage(item);
+    if (!target) {
+      let shell = findMessageById(item.id) || findTurnContainerByIds(item.containerIds);
+      if (!shell) shell = await seekMessage(item.id, item.text, 'user', isCurrent);
+      if (!isCurrent()) return;
+      if (!shell) shell = await loadEarlierDomUntilFound(item.containerIds, isCurrent);
+      if (!isCurrent()) return;
+      if (shell) {
+        // Scroll the shell's START solely to make its user message mount.
+        // Centering a whole turn can land halfway through a long answer.
+        shell.scrollIntoView({ behavior: 'instant', block: 'start', inline: 'nearest' });
+        target = await waitForCondition(() =>
+          !isCurrent() || resolveOutlineUserMessage(item), MESSAGE_MOUNT_TIMEOUT);
+      }
+    }
+    if (!isCurrent()) return;
+    if (!target || !alignOutlineUserMessage(item)) {
+      outlineManualActiveUntil = 0;
+      queueOutlineActiveUpdate();
+      showToast('Cannot locate this Outline user message');
+      return;
+    }
+    // Resolve fresh DOM after each pause: scrolling can replace the message
+    // node or change the virtualized turn's height in subsequent frames.
+    for (const delay of [100, 250, 400]) {
+      await wait(delay);
+      if (!isCurrent()) return;
+      alignOutlineUserMessage(item);
+    }
+    outlineManualActiveUntil = performance.now() + 900;
+    outlineActiveTimer = setTimeout(queueOutlineActiveUpdate, 950);
+  }
+
+  async function seekMessage(messageId, text, role, isCurrent = () => true) {
+    const cache = getConversationCache(getConversationId());
+    let records = cache.messages.filter(message => ['user', 'assistant'].includes(message.author?.role));
+    let targetIndex = records.findIndex(message => message.id === messageId);
+    if (targetIndex === -1 && text) {
+      const matches = records.filter(message => apiMessageMatchesText(message, text, role));
+      if (matches.length === 1) targetIndex = records.indexOf(matches[0]);
+    }
+    if (targetIndex === -1) return null;
+    const targetId = records[targetIndex].id;
+    const generation = navigationGeneration;
+    const host = getScrollHost(getConversationRoot());
+    let lower = null;
+    let upper = null;
+    for (let attempt = 0; attempt < 24; attempt++) {
+      if (generation !== navigationGeneration || !isCurrent()) return null;
+      const found = findMessageById(targetId) || findMessageById(messageId);
+      if (found) return found;
+      const bounds = getScrollBounds(host);
+      lower = Math.max(bounds.minimum, lower ?? bounds.minimum);
+      upper = Math.min(bounds.maximum, upper ?? bounds.maximum);
+      const viewport = host === document.scrollingElement
+        ? { top: 0, bottom: window.innerHeight } : host.getBoundingClientRect();
+      const mounted = getMessageElements().filter(node => {
+        const rect = node.getBoundingClientRect();
+        return rect.height > 0 && rect.bottom >= viewport.top && rect.top <= viewport.bottom;
+      }).map(node => records.findIndex(record => record.id === getMessageId(node))).filter(index => index >= 0);
+      if (mounted.length) {
+        if (targetIndex < Math.min(...mounted)) upper = Math.min(upper, host.scrollTop);
+        else if (targetIndex > Math.max(...mounted)) lower = Math.max(lower, host.scrollTop);
+      }
+      const ratio = records.length > 1 ? targetIndex / (records.length - 1) : 0;
+      const top = attempt === 0
+        ? bounds.minimum + (bounds.maximum - bounds.minimum) * ratio
+        : (lower + upper) / 2;
+      host.scrollTo({ top, behavior: 'instant' });
+      await wait(260);
+    }
+    return generation === navigationGeneration && isCurrent() ? findMessageById(targetId) : null;
+  }
+
+  async function loadEarlierDomUntilFound(candidateIds, isCurrent = () => true) {
+    const generation = navigationGeneration;
     for (let page = 0; page < MAX_CONVERSATION_PAGES; page++) {
+      if (generation !== navigationGeneration || !isCurrent()) return null;
       const existing = findTurnContainerByIds(candidateIds);
       if (existing) return existing;
 
       const loaded = await triggerPreviousDomPage();
+      if (generation !== navigationGeneration || !isCurrent()) return null;
       const found = findTurnContainerByIds(candidateIds);
       if (found) return found;
       if (!loaded) break;
@@ -2101,35 +2670,25 @@
   }
 
   async function triggerPreviousDomPage() {
-    const before = getTurnContainers().map(
-      element => element.getAttribute('data-turn-id-container')
-    );
+    const before = getTurnContainers().map(element => getContainerId(element) || element.id);
     const firstTurn = getTurnContainers()[0];
 
     if (!firstTurn) return false;
 
     const oldFirstId = before[0];
-    const scrollHost =
-      firstTurn.closest(SCROLL_ROOT_SELECTOR) ||
-      findScrollableAncestor(firstTurn) ||
-      document.scrollingElement;
+    const scrollHost = getScrollHost(firstTurn);
 
     firstTurn.scrollIntoView({ behavior: 'instant', block: 'start' });
 
     const changed = waitForCondition(() => {
-      const now = getTurnContainers().map(
-        element => element.getAttribute('data-turn-id-container')
-      );
+      const now = getTurnContainers().map(element => getContainerId(element) || element.id);
       return now[0] !== oldFirstId || now.length > before.length;
     }, DOM_PAGE_LOAD_TIMEOUT);
 
     await nextAnimationFrames(2);
-    const currentTop = scrollHost.scrollTop;
-    scrollHost.scrollTop = currentTop > 0
-      ? Math.max(0, currentTop - 200)
-      : 1;
+    const bounds = getScrollBounds(scrollHost);
+    scrollHost.scrollTo({ top: bounds.minimum, behavior: 'instant' });
     await nextAnimationFrames(1);
-    scrollHost.scrollTop = Math.max(0, scrollHost.scrollTop - 1);
     scrollHost.dispatchEvent(new Event('scroll', { bubbles: true }));
     window.dispatchEvent(new Event('scroll', { bubbles: true }));
 
@@ -2137,12 +2696,14 @@
   }
 
   function findScrollableAncestor(element) {
-    let current = element?.parentElement;
+    if (!isConversationElement(element)) return null;
+    let current = element;
 
     while (current) {
       const style = getComputedStyle(current);
       if (
-        /(auto|scroll|overlay)/.test(style.overflowY) &&
+        /^(auto|scroll|overlay|hidden)$/.test(style.overflowY) &&
+        current.clientHeight > 0 && current.clientWidth > 0 &&
         current.scrollHeight > current.clientHeight
       ) {
         return current;
@@ -2215,14 +2776,8 @@
       return null;
     }
 
-    const messages = [
-      ...(searchRoot.matches?.(MESSAGE_SELECTOR) ? [searchRoot] : []),
-      ...searchRoot.querySelectorAll(MESSAGE_SELECTOR),
-    ];
-    const userMessages = messages.filter(
-      message =>
-        message.getAttribute('data-message-author-role') === 'user'
-    );
+    const messages = getMessageElements(searchRoot);
+    const userMessages = messages.filter(message => getMessageRole(message) === 'user');
     const candidates = userMessages.length ? userMessages : messages;
 
     for (let index = candidates.length - 1; index >= 0; index--) {
@@ -2284,16 +2839,26 @@
     if (!wanted.size) return null;
 
     return getTurnContainers().find(container =>
-      wanted.has(container.getAttribute('data-turn-id-container'))
+      wanted.has(getContainerId(container)) || wanted.has(getMessageId(container))
     ) || null;
   }
 
   function findMessageById(messageId) {
     if (!messageId) return null;
 
-    return [...document.querySelectorAll(MESSAGE_SELECTOR)].find(
-      message => message.getAttribute('data-message-id') === messageId
-    ) || null;
+    const messages = getMessageElements();
+    const direct = messages.find(message => {
+      if (getMessageId(message) === messageId) return true;
+      const node = message.closest('[data-chatgpt-search-message-ids]');
+      return node?.getAttribute('data-chatgpt-search-message-ids')?.split(/[\s,]+/).includes(messageId);
+    });
+    if (direct) return direct;
+    const record = conversationApiCache.get(getConversationId())?.messages.find(item => item.id === messageId);
+    const text = normalizeText(getApiMessageText(record));
+    if (!text) return null;
+    const matches = messages.filter(message => getMessageRole(message) === record.author?.role &&
+      normalizeText(getCanonicalRootText(message)) === text);
+    return matches.length === 1 ? matches[0] : null;
   }
 
   function getLocatorFields(kind) {
@@ -2327,18 +2892,19 @@
   }
 
   function backfillMountedLocator(bookmark, kind, targetElement) {
+    if (!isConversationElement(targetElement)) return;
     const fields = getLocatorFields(kind);
     const message = targetElement.matches?.(MESSAGE_SELECTOR)
       ? targetElement
       : targetElement.closest?.(MESSAGE_SELECTOR);
     const container = targetElement.closest?.(TURN_CONTAINER_SELECTOR);
-    const containerId = container?.getAttribute('data-turn-id-container');
+    const containerId = getContainerId(container);
     const turnID = getTurnIndex(targetElement);
 
-    if (message?.getAttribute('data-message-id')) {
-      bookmark[fields.messageId] = message.getAttribute('data-message-id');
+    if (getMessageId(message)) {
+      bookmark[fields.messageId] = getMessageId(message);
       bookmark[fields.messageRole] =
-        message.getAttribute('data-message-author-role') ||
+        getMessageRole(message) ||
         bookmark[fields.messageRole] ||
         null;
     }
@@ -2378,7 +2944,10 @@
   }
 
   function getTurnContainers() {
-    return [...document.querySelectorAll(TURN_CONTAINER_SELECTOR)];
+    const root = getConversationRoot();
+    if (!root) return [];
+    const nodes = [...root.querySelectorAll(TURN_CONTAINER_SELECTOR)].filter(isConversationElement);
+    return nodes.filter(node => !nodes.some(other => other !== node && other.contains(node)));
   }
 
   function getTurnIndex(targetElement) {
@@ -2398,70 +2967,47 @@
     return null;
   }
 
-  function monitorPendingReply(
-    selectionInfo,
-    replyContent,
-    upgradeBookmarkId = null
-  ) {
-    const initialTurns = getTurnContainers();
-    const initialTurnCount = initialTurns.length;
-
+  function monitorPendingReply(selectionInfo, replyContent, upgradeBookmarkId = null) {
+    const initialMessages = new Set(getMessageElements());
+    const initialIds = new Set([
+      ...[...initialMessages].map(getMessageId),
+      ...getConversationCache(getConversationId()).messages.map(message => message.id),
+    ].filter(Boolean));
+    const deadline = Date.now() + 120000;
+    const generation = navigationGeneration;
     const timer = setInterval(() => {
-      const currentTurns = getTurnContainers();
-      const currentTurnCount = currentTurns.length;
-
-      if (currentTurnCount === initialTurnCount) {
+      if (Date.now() > deadline || generation !== navigationGeneration) {
+        clearInterval(timer);
+        replyTurnMonitorTimers.delete(timer);
         return;
       }
-
-      clearInterval(timer);
-      replyTurnMonitorTimers.delete(timer);
-
-      const newTurns = currentTurns.slice(initialTurnCount);
-      let replyLocator = null;
-      let replyQuestion = '';
-
-      for (let index = newTurns.length - 1; index >= 0; index--) {
-        const match = findReplyMatch(newTurns[index], replyContent);
-
-        if (match) {
-          const replyContainer = match.targetMessage.closest(
-            TURN_CONTAINER_SELECTOR
-          );
-          replyLocator = {
-            turnID: getTurnIndex(match.targetMessage),
-            messageId: match.targetMessage.getAttribute('data-message-id'),
-            messageRole: match.targetMessage.getAttribute(
-              'data-message-author-role'
-            ),
-            turnContainerId: replyContainer?.getAttribute(
-              'data-turn-id-container'
-            ) || null,
-          };
-          replyQuestion = extractReplyQuestion(
-            match.targetMessage.innerText,
-            replyContent
-          );
-          break;
-        }
-      }
-
-      if (isValidTurnID(replyLocator?.turnID)) {
+      const messages = getMessageElements().filter(message =>
+        getMessageRole(message) === 'user' && !initialMessages.has(message) &&
+        (!getMessageId(message) || !initialIds.has(getMessageId(message))));
+      for (const message of messages.reverse()) {
+        const match = findReplyMatch(message, replyContent);
+        if (!match) continue;
+        const replyContainer = message.closest(TURN_CONTAINER_SELECTOR);
+        const replyLocator = {
+          turnID: getTurnIndex(message),
+          messageId: getMessageId(message),
+          messageRole: 'user',
+          turnContainerId: getContainerId(replyContainer),
+        };
+        if (!replyLocator.messageId && !isValidTurnID(replyLocator.turnID)) continue;
+        clearInterval(timer);
+        replyTurnMonitorTimers.delete(timer);
         const result = createBookmarkFromPendingSelection(
-          replyContent,
-          selectionInfo,
-          replyLocator,
-          replyQuestion,
+          replyContent, selectionInfo, replyLocator,
+          extractReplyQuestion(message.innerText || message.textContent, replyContent),
           upgradeBookmarkId
         );
-        showToast(
-          result?.status === 'updated'
-            ? 'Reply has been sent and Bookmark updated'
-            : 'Reply has been sent and Bookmark added'
-        );
+        showToast(result?.status === 'updated'
+          ? 'Reply has been sent and Bookmark updated'
+          : 'Reply has been sent and Bookmark added');
+        return;
       }
     }, 250);
-
     replyTurnMonitorTimers.add(timer);
   }
 
@@ -2601,10 +3147,7 @@
       return null;
     }
 
-    const messages = [...document.querySelectorAll(MESSAGE_SELECTOR)];
-    const message = messages.find(
-      item => item.getAttribute('data-message-id') === bookmark.messageId
-    );
+    const message = findMessageById(bookmark.messageId);
 
     if (!message) {
       return null;
@@ -2638,20 +3181,8 @@
   }
 
   function resolveScrollRoot(bookmark) {
-    const roots = [...document.querySelectorAll(SCROLL_ROOT_SELECTOR)];
-
-    if (!roots.length) {
-      return null;
-    }
-
-    if (
-      Number.isInteger(bookmark.rootIndex) &&
-      roots[bookmark.rootIndex]
-    ) {
-      return roots[bookmark.rootIndex];
-    }
-
-    return roots[0];
+    const message = findMessageById(bookmark.messageId);
+    return getConversationRoot(message) || getConversationRoot();
   }
 
   function locateByDomPath(scrollRoot, bookmark) {
@@ -2842,7 +3373,7 @@
 
   function getExpectedBookmarkStart(root, bookmark) {
     const rootMessageId = root.matches?.(MESSAGE_SELECTOR)
-      ? root.getAttribute('data-message-id')
+      ? getMessageId(root)
       : null;
 
     if (
@@ -2857,43 +3388,32 @@
   }
 
   function scrollRangeToCenter(scrollRoot, range) {
+    const targetElement = getParentElement(range.startContainer);
+    const endElement = getParentElement(range.endContainer);
+    if (!isConversationElement(scrollRoot) || !isConversationElement(targetElement) ||
+        !isConversationElement(endElement) || !scrollRoot.contains(targetElement) ||
+        !scrollRoot.contains(endElement)) return false;
     const rect = getUsefulRangeRect(range);
 
     if (!rect) {
-      getParentElement(range.startContainer)?.scrollIntoView({
-        behavior: 'instant',
-        block: 'center',
-      });
-      return;
+      const targetRect = targetElement.getBoundingClientRect();
+      if (targetRect.width <= 0 || targetRect.height <= 0) return false;
+      targetElement.scrollIntoView({ behavior: 'instant', block: 'center' });
+      return true;
     }
 
-    const rootRect = scrollRoot.getBoundingClientRect();
-    const rootStyle = getComputedStyle(scrollRoot);
-
-    const isScrollable =
-      scrollRoot.scrollHeight > scrollRoot.clientHeight &&
-      ['auto', 'scroll', 'overlay'].includes(rootStyle.overflowY);
-
-    if (!isScrollable) {
-      getParentElement(range.startContainer)?.scrollIntoView({
-        behavior: 'instant',
-        block: 'center',
-      });
-      return;
-    }
-
-    const rangeCenterInsideRoot =
-      rect.top -
-      rootRect.top +
-      scrollRoot.scrollTop +
-      rect.height / 2;
-
-    const targetScrollTop =
-      rangeCenterInsideRoot - scrollRoot.clientHeight / 2;
-
-    // Direct assignment is synchronous and cannot inherit a site's
-    // scroll-behavior: smooth CSS.
-    scrollRoot.scrollTop = Math.max(0, targetScrollTop);
+    const host = getScrollHost(targetElement);
+    const isDocument = host === document.scrollingElement;
+    const top = isDocument ? 0 : host.getBoundingClientRect().top;
+    const height = isDocument ? window.innerHeight : host.clientHeight;
+    if (height <= 0 || !isConversationElement(host)) return false;
+    const bounds = getScrollBounds(host);
+    const target = host.scrollTop + rect.top - top + rect.height / 2 - height / 2;
+    host.scrollTo({
+      top: Math.min(bounds.maximum, Math.max(bounds.minimum, target)),
+      behavior: 'instant',
+    });
+    return true;
   }
 
   /**
@@ -2901,6 +3421,20 @@
    */
 
   function initializePersistentHighlights() {
+    const pageObserver = new MutationObserver(mutations => {
+      ensureUiMounted();
+      if (mutations.some(mutation => !mutation.target.closest?.('#tm-bookmark-window, #tm-bookmark-selection-button'))) {
+        scheduleOutlineDomSync();
+        queueOutlineActiveUpdate();
+      }
+    });
+    pageObserver.observe(document.documentElement, {
+      childList: true, characterData: true, subtree: true,
+      attributes: true,
+      attributeFilter: ['data-turn', 'data-message-id', 'data-message-author-role',
+        'data-turn-key', 'data-chatgpt-search-message-ids', 'data-testid',
+        'data-app-shell-active-page', 'hidden', 'aria-hidden', 'style'],
+    });
     if (!CSS.highlights || typeof Highlight === 'undefined') return;
 
     persistentBookmarkHighlight = new Highlight();
@@ -2929,6 +3463,11 @@
       let needsRefresh = false;
 
       for (const mutation of mutations) {
+        if (mutation.target.closest?.('#tm-bookmark-window, #tm-bookmark-selection-button')) continue;
+        if (mutation.type === 'attributes') {
+          observeTurnContainers(mutation.target);
+          needsRefresh = true;
+        }
         for (const node of mutation.addedNodes) {
           if (node.nodeType === Node.ELEMENT_NODE) {
             observeTurnContainers(node);
@@ -2946,6 +3485,11 @@
       childList: true,
       characterData: true,
       subtree: true,
+      attributes: true,
+      attributeFilter: ['data-message-id', 'data-message-author-role', 'data-turn',
+        'data-turn-key', 'data-content-search-turn-key', 'data-testid',
+        'data-chatgpt-search-message-ids', 'data-chatgpt-search-unit-key',
+        'data-app-shell-active-page', 'hidden', 'aria-hidden', 'style'],
     });
     observeTurnContainers(document);
   }
@@ -2959,7 +3503,7 @@
     ];
 
     for (const container of containers) {
-      if (observedTurnContainers.has(container)) continue;
+      if (!isConversationElement(container) || observedTurnContainers.has(container)) continue;
       observedTurnContainers.add(container);
       persistentHighlightObserver.observe(container);
     }
@@ -2980,7 +3524,7 @@
     prunePersistentHighlightRanges();
 
     for (const container of [...intersectingTurnContainers]) {
-      if (!container.isConnected) {
+      if (!isConversationElement(container)) {
         intersectingTurnContainers.delete(container);
         continue;
       }
@@ -2989,7 +3533,7 @@
   }
 
   function highlightBookmarksInContainer(container) {
-    if (!container.querySelector(MESSAGE_SELECTOR)) return;
+    if (!getMessageElements(container).length) return;
 
     for (const bookmark of bookmarks) {
       const targetRange = locatePersistentBookmarkRange(container, bookmark);
@@ -3016,7 +3560,7 @@
     // Resolve once against the whole conversation root and only paint the
     // turn that owns the winning range. Searching every visible turn
     // independently makes identical text look like multiple bookmarks.
-    const scrollRoot = container.closest(SCROLL_ROOT_SELECTOR);
+    const scrollRoot = getConversationRoot(container);
     const range = scrollRoot
       ? locateAnchoredBookmarkRange(scrollRoot, bookmark)
       : null;
@@ -3044,7 +3588,7 @@
     // If the message id is stale or belongs to an older bookmark, constrain
     // text recovery to the recorded turn before considering legacy hints.
     const containerIds = getBookmarkContainerIds(bookmark, 'reply');
-    const containerId = container.getAttribute('data-turn-id-container');
+    const containerId = getContainerId(container);
 
     if (containerIds.length) {
       if (!containerIds.includes(containerId)) return null;
@@ -3058,7 +3602,7 @@
 
     // Very old records may contain only reply text. Pick one conversation-wide
     // match, then highlight it only when its owning turn is visited.
-    const scrollRoot = container.closest(SCROLL_ROOT_SELECTOR);
+    const scrollRoot = getConversationRoot(container);
     const match = findReplyMatch(scrollRoot, replyContent);
     return isRangeInsideContainer(match?.targetRange, container)
       ? match.targetRange
@@ -3104,7 +3648,7 @@
       const startElement = getParentElement(entry.range.startContainer);
       const endElement = getParentElement(entry.range.endContainer);
 
-      if (!startElement?.isConnected || !endElement?.isConnected) {
+      if (!isConversationElement(startElement) || !isConversationElement(endElement)) {
         entry.highlight.delete(entry.range);
         persistentHighlightRanges.delete(key);
       }
@@ -3538,10 +4082,7 @@
       return;
     }
 
-    const message = [...document.querySelectorAll(MESSAGE_SELECTOR)].find(
-      item =>
-        item.getAttribute('data-message-id') === selectionInfo.messageId
-    );
+    const message = findMessageById(selectionInfo.messageId);
 
     if (!message) {
       showToast('Cannot find the message for the selection');
@@ -3727,16 +4268,26 @@
   }
 
   function insertPlainTextIntoPrompt(text) {
-    const editor = document.querySelector(
-      '#prompt-textarea.ProseMirror[contenteditable="true"], ' +
-      '.ProseMirror[contenteditable="true"][role="textbox"]'
-    );
+    const editor = [...document.querySelectorAll(
+      '#prompt-textarea[contenteditable="true"], ' +
+      '.ProseMirror[contenteditable="true"][role="textbox"], ' +
+      'form [contenteditable="true"][role="textbox"], textarea#prompt-textarea'
+    )].find(node => isConversationElement(node) &&
+      !node.closest('#tm-bookmark-window'));
 
     if (!editor) {
       return false;
     }
 
     editor.focus();
+    if (editor instanceof HTMLTextAreaElement) {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set;
+      const value = `${editor.value}${editor.value.trim() ? '\n\n' : ''}${text}`;
+      if (setter) setter.call(editor, value);
+      else editor.value = value;
+      editor.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: text }));
+      return true;
+    }
 
     const selection = window.getSelection();
     const range = document.createRange();
@@ -4096,7 +4647,6 @@
     document.documentElement.appendChild(bookmarkWindow);
     initializeOutlineIntersectionObserver(body);
     setBookmarkWindowTab('bookmarks');
-    setWindowCollapsed(true);
   }
 
   function setBookmarkWindowTab(tab, expand = false) {
@@ -4239,9 +4789,7 @@
     }
 
     outlineList.replaceChildren();
-    const items = [...outlineMessages.values()].sort(
-      (left, right) => right.createTime - left.createTime
-    );
+    const items = getOutlineItemsNewestFirst();
 
     outlineEmptyMessage.style.display = items.length ? 'none' : 'block';
     outlineEmptyMessage.textContent =
@@ -4253,6 +4801,7 @@
       const button = document.createElement('button');
       button.type = 'button';
       button.className = 'tm-outline-item';
+      button.dataset.messageId = item.id;
       button.title = item.displayText || item.text;
 
       const text = document.createElement('div');
@@ -4264,7 +4813,7 @@
 
       const meta = document.createElement('div');
       meta.className = 'tm-outline-item-meta';
-      meta.textContent = formatDate(item.createTime * 1000);
+      meta.textContent = item.createTime ? formatDate(item.createTime * 1000) : 'Time unavailable';
 
       button.append(text, meta);
       button.addEventListener('click', () => {
@@ -4276,10 +4825,21 @@
     if (outlineTabButton && outlineLoadedConversationId) {
       outlineTabButton.textContent = `Outline ${items.length}`;
     }
+    renderOutlineActiveState();
+    queueOutlineActiveUpdate();
+  }
+
+  function getCurrentPageUrl() {
+    try {
+      return new URL(location.href);
+    } catch {
+      return null;
+    }
   }
 
   function createBookmarkLink(bookmark, target) {
-    const url = new URL(location.href);
+    const url = getCurrentPageUrl();
+    if (!url) return '';
     url.searchParams.set('bookmark', bookmark.id);
     url.searchParams.set('target', target === 'reply' ? 'reply' : 'mark');
     return url.href;
@@ -4312,7 +4872,8 @@
   }
 
   async function maybeJumpToLinkedBookmark() {
-    const url = new URL(location.href);
+    const url = getCurrentPageUrl();
+    if (!url) return;
     const bookmarkId = url.searchParams.get('bookmark') || '';
     const target = url.searchParams.get('target');
 
@@ -4417,7 +4978,7 @@
         const containers = getTurnContainers();
         return containers.find(container => {
           const message = container.querySelector(MESSAGE_SELECTOR);
-          const scrollRoot = container.closest(SCROLL_ROOT_SELECTOR);
+          const scrollRoot = getConversationRoot(container);
           return message && scrollRoot;
         }) || false;
       }, Math.min(remaining, 5000));
@@ -4432,7 +4993,7 @@
 
       if (
         readyContainer.isConnected &&
-        readyContainer.closest(SCROLL_ROOT_SELECTOR) &&
+        getConversationRoot(readyContainer) &&
         readyContainer.querySelector(MESSAGE_SELECTOR)
       ) {
         return true;
@@ -4490,11 +5051,6 @@
   function syncWindowCollapsedAfterUrlSettles(time = 5000) {
     clearTimeout(autoExpandTimer);
     autoExpandTimer = null;
-
-    if (bookmarks.length === 0) {
-      setWindowCollapsed(true);
-      return;
-    }
 
     autoExpandTimer = setTimeout(() => {
       autoExpandTimer = null;
@@ -4773,27 +5329,51 @@
 
   function installUrlChangeListener() {
     const notify = () => window.dispatchEvent(new Event('tm:urlchange'));
-
+    const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
     for (const method of ['pushState', 'replaceState']) {
-      const original = history[method];
-      history[method] = function (...args) {
-        const result = original.apply(this, args);
-        notify();
-        return result;
-      };
+      const original = pageWindow.history[method];
+      try {
+        pageWindow.history[method] = function (...args) {
+          const result = original.apply(this, args);
+          notify();
+          return result;
+        };
+      } catch {
+        // URL polling below also handles isolated userscript worlds.
+      }
     }
+    setInterval(() => {
+      ensureUiMounted();
+      if (location.href !== navigationUrl) notify();
+    }, 1000);
 
     window.addEventListener('popstate', notify);
     window.addEventListener('hashchange', notify);
     window.addEventListener('tm:urlchange', handleUrlChange);
   }
 
+  function ensureUiMounted() {
+    if (!document.body) return;
+    for (const element of [bookmarkWindow, bookmarkButton, bookmarkImportInput]) {
+      if (element && !element.isConnected) document.body.appendChild(element);
+    }
+    if (!document.getElementById('tm-bookmark-styles')) injectStyles();
+  }
+
   function handleUrlChange() {
+    navigationUrl = location.href;
+    const conversationId = getConversationId();
+    const conversationChanged = conversationId !== navigationConversationId;
+    const firstConversationStarted = !navigationConversationId && Boolean(conversationId);
+    if (conversationChanged) {
+      if (!firstConversationStarted) navigationGeneration++;
+      navigationConversationId = conversationId;
+    }
     clearTimeout(autoExpandTimer);
     autoExpandTimer = null;
     clearTimeout(highlightSingleClickTimer);
     highlightSingleClickTimer = null;
-    clearReplyTurnMonitors();
+    if (conversationChanged && !firstConversationStarted) clearReplyTurnMonitors();
 
     // history events may fire before location has settled in some frameworks.
     queueMicrotask(() => {
@@ -4813,6 +5393,20 @@
       outlineLoadedConversationId = '';
       outlineStatusMessage = '';
       outlineMessages.clear();
+      outlineApiReady = false;
+      clearTimeout(outlineDomTimer);
+      outlineDomTimer = null;
+      outlineDomRoot = null;
+      outlineMessageOrder = [];
+      outlineOrderConversationId = '';
+      outlineActiveId = '';
+      outlineManualActiveUntil = 0;
+      clearTimeout(outlineActiveTimer);
+      outlineActiveTimer = null;
+      if (outlineActiveFrame !== null) cancelAnimationFrame(outlineActiveFrame);
+      outlineActiveFrame = null;
+      outlineScrollHost?.removeEventListener('scroll', queueOutlineActiveUpdate);
+      outlineScrollHost = null;
       outlineNextBefore = null;
       outlineLoadedPageCount = 0;
       outlineHasMore = false;
@@ -4897,6 +5491,7 @@
 
   function injectStyles() {
     const style = document.createElement('style');
+    style.id = 'tm-bookmark-styles';
 
     style.textContent = `
       #tm-bookmark-selection-button {
@@ -5097,6 +5692,17 @@
 
       .tm-outline-item:hover {
         background: rgba(127, 127, 127, 0.1);
+      }
+
+      .tm-outline-item.tm-outline-item-active {
+        background: rgba(37, 99, 235, 0.13);
+        box-shadow: inset 3px 0 0 rgb(37, 99, 235);
+        color: rgb(29, 78, 216);
+      }
+
+      .tm-outline-item:focus-visible {
+        outline: 2px solid rgb(37, 99, 235);
+        outline-offset: -2px;
       }
 
       .tm-outline-item-text {
@@ -5325,6 +5931,12 @@
         .tm-bookmark-tab:hover,
         .tm-bookmark-icon-button:hover {
           background: rgba(255, 255, 255, 0.08);
+        }
+
+        .tm-outline-item.tm-outline-item-active {
+          background: rgba(96, 165, 250, 0.2);
+          box-shadow: inset 3px 0 0 rgb(96, 165, 250);
+          color: rgb(147, 197, 253);
         }
 
         .tm-bookmark-tab {
