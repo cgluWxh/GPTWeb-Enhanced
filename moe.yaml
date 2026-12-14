@@ -1,0 +1,7 @@
+# 纯用户脚本应用：没有页面和后端，只用平台的登录（SSO 弹窗换 token）和 user 作用域 KV。
+name: gptweb
+access: login
+origins:
+  - https://chatgpt.com
+  - https://chat.openai.com
+  - https://www.chatgpt.com

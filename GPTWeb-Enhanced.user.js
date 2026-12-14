@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ChatGPT Web Enhanced: Copy & Bookmark
 // @namespace    https://831.moe/
-// @version      1.6.4
+// @version      1.7.0
 // @description  Copy selected text as Markdown, bookmark selections, and jump to them later. Works on ChatGPT Web.
 // @author       cgluWxh
 // @match        https://chat.openai.com/*
@@ -11,7 +11,8 @@
 // @grant        unsafeWindow
 // @run-at       document-start
 // @connect      app.831.moe
-// @require      https://app.831.moe/console/moengine-sdk.global.js
+// @connect      gptweb.831.moe
+// @require      https://app.831.moe/_moe/client.js
 // @updateURL    https://raw.githubusercontent.com/cgluWxh/GPTWeb-Enhanced/main/GPTWeb-Enhanced.user.js
 // ==/UserScript==
 
@@ -253,14 +254,12 @@
 
   // Cloud sync (MoEngine). Set CLOUD_BASE_URL to your engine's public origin.
   // The engine must be reachable with the same scheme as this page (https).
-  const CLOUD_BASE_URL = 'https://app.831.moe';
+  const CLOUD_PLATFORM_ORIGIN = 'https://app.831.moe';
+  const CLOUD_BASE_URL = 'https://gptweb.831.moe';
   const CLOUD_APP_ID = 'gptweb';
   const CLOUD_TOKEN_KEY = 'tm-bookmarks:cloud:token';
-  const CLOUD_COLLECTION = 'bookmarks';
-  const CLOUD_DB_NAME = 'moengine-gptweb';
 
   let cloudClient = null;
-  let cloudKv = null;
   let bookmarkImportInput = null;
 
   migrateBookmarkData();
@@ -374,63 +373,46 @@
     return Boolean(localStorage.getItem(CLOUD_TOKEN_KEY));
   }
 
+  // 书签存在 MoEngine 的 user 作用域 KV，key 是对话地址。
+  // 客户端来自 @require 的 /_moe/client.js（全局 Moe）；请求走 GM_xmlhttpRequest，绕开 ChatGPT 的 CSP。
   function getCloudClient() {
-    if (typeof MoEngine === 'undefined') {
-      throw new Error('MoEngine SDK not loaded');
+    if (typeof Moe === 'undefined') {
+      throw new Error('MoEngine client not loaded');
     }
     if (cloudClient === null) {
-      const gmFetch =
+      const gmRequest =
         typeof GM !== 'undefined' && typeof GM.xmlHttpRequest === 'function'
-          ? MoEngine.createGmFetch(details => GM.xmlHttpRequest(details))
-          : undefined;
-      cloudClient = MoEngine.createMoEngineClient({
+          ? details => GM.xmlHttpRequest(details)
+          : GM_xmlhttpRequest;
+      cloudClient = Moe.createClient({
         baseUrl: CLOUD_BASE_URL,
-        appId: CLOUD_APP_ID,
-        accessToken: () => localStorage.getItem(CLOUD_TOKEN_KEY),
-        ...(gmFetch ? { fetch: gmFetch } : {}),
+        fetch: Moe.gmFetch(gmRequest),
+        sso: {
+          platformOrigin: CLOUD_PLATFORM_ORIGIN,
+          appId: CLOUD_APP_ID,
+          deviceName: 'GPTWebEnhanced',
+          storage: {
+            get: () => localStorage.getItem(CLOUD_TOKEN_KEY),
+            set: (_key, value) => localStorage.setItem(CLOUD_TOKEN_KEY, value),
+            remove: () => localStorage.removeItem(CLOUD_TOKEN_KEY),
+          },
+        },
       });
     }
     return cloudClient;
   }
 
-  async function ensureCloudKv() {
-    if (cloudKv !== null) return cloudKv;
-    const client = getCloudClient();
-    cloudKv = await client.openKv({
-      collection: CLOUD_COLLECTION,
-      storage: new MoEngine.IndexedDbKvStorage({
-        dbName: CLOUD_DB_NAME,
-        storeName: CLOUD_COLLECTION,
-      }),
-    });
-    return cloudKv;
-  }
-
   async function cloudLoad(urlKey) {
-    const kv = await ensureCloudKv();
-    const value = await kv.getItem(urlKey);
+    const value = await getCloudClient().kv('user').get(urlKey);
     return Array.isArray(value) ? value : [];
   }
 
   async function cloudSave(urlKey, storedBookmarks) {
-    const kv = await ensureCloudKv();
-    await kv.setItem(urlKey, storedBookmarks);
+    await getCloudClient().kv('user').set(urlKey, storedBookmarks);
   }
 
   async function cloudRemove(urlKey) {
-    const kv = await ensureCloudKv();
-
-    if (typeof kv.removeItem === 'function') {
-      await kv.removeItem(urlKey);
-      return;
-    }
-
-    if (typeof kv.deleteItem === 'function') {
-      await kv.deleteItem(urlKey);
-      return;
-    }
-
-    throw new Error('Cloud KV storage does not support key removal');
+    await getCloudClient().kv('user').delete(urlKey);
   }
 
   async function loadBookmarks(urlKey = currentUrlKey) {
@@ -489,122 +471,60 @@
     }
 
     try {
-      await getCloudClient().auth.me();
+      // 不弹窗，只检查已保存的 token；失效时客户端会自动清掉它。
+      const user = await getCloudClient().ensureLogin({ redirect: false });
+      if (!user) {
+        showToast('Cloud login expired. Please log in again.');
+      }
       await refreshBookmarks(currentUrlKey);
     } catch (error) {
-      if (error?.status === 401) {
-        localStorage.removeItem(CLOUD_TOKEN_KEY);
-        cloudClient = null;
-        cloudKv = null;
-        showToast('Cloud login expired. Please log in again.');
-        return;
-      }
       console.error('[Text Bookmarks] Cloud login check failed:', error);
       showToast('Unable to verify cloud login');
     }
   }
 
   async function ssoLogin() {
-    if (typeof MoEngine === 'undefined') {
-      showToast('MoEngine SDK is not loaded');
-      return;
-    }
-    const client = getCloudClient();
-    const state = crypto.randomUUID();
-    let engineOrigin;
+    let client;
     try {
-      engineOrigin = new URL(CLOUD_BASE_URL).origin;
+      client = getCloudClient();
     } catch {
-      showToast('Invalid cloud service URL');
+      showToast('MoEngine client is not loaded');
       return;
     }
-    // 回调落在引擎自带的固定中继页（全局窄放行），页面把 code/state 经
-    // postMessage 交回主窗口；主窗口再用 GM 运输层做 exchange，避免被
-    // ChatGPT SPA 清参、也绕开页面 CORS/混合内容。
-    const callbackUrl = `${engineOrigin}/console/sso-callback.html`;
-    let ssoUrl;
     try {
-      ssoUrl = new URL(client.auth.buildSsoLoginUrl(callbackUrl, state));
-      if (ssoUrl.origin !== engineOrigin || ssoUrl.protocol !== 'https:') {
-        throw new Error('Untrusted SSO origin');
-      }
-    } catch {
-      showToast('Invalid SSO login URL');
+      // 弹窗登录（由菜单点击触发），token 存进 CLOUD_TOKEN_KEY。
+      await client.login();
+    } catch (error) {
+      showToast(
+        error?.code === 'popup_blocked'
+          ? 'Popup blocked: allow popups for SSO login'
+          : `SSO login failed: ${error?.message || 'cancelled'}`
+      );
       return;
     }
-    const popup = window.open(ssoUrl.href, 'moengine-sso', 'width=460,height=640');
-
-    if (!popup) {
-      showToast('Popup blocked: allow popups for SSO login');
-      return;
-    }
-
-    const result = await new Promise(resolve => {
-      const deadline = Date.now() + 120000;
-      const onMessage = event => {
-        const data = event.data;
-
-        if (
-          data &&
-          data.type === 'moengine:sso' &&
-          data.state === state &&
-          event.origin === engineOrigin
-        ) {
-          window.removeEventListener('message', onMessage);
-          resolve(data);
-        }
-      };
-      window.addEventListener('message', onMessage);
-
-      const poll = setInterval(() => {
-        if (popup.closed || Date.now() > deadline) {
-          clearInterval(poll);
-          window.removeEventListener('message', onMessage);
-          resolve(null);
-        }
-      }, 500);
-    });
-
-    if (!popup.closed) popup.close();
-
-    if (!result || !result.code) {
-      showToast('SSO login cancelled or timed out');
-      return;
-    }
-
     try {
-      const grant = await client.auth.exchange({
-        code: result.code,
-        callbackUrl,
-        deviceName: 'GPTWebEnhanced',
-      });
-      localStorage.setItem(CLOUD_TOKEN_KEY, grant.access_token);
-      cloudClient = null;
-      cloudKv = null;
       await migrateLocalToCloud();
       await refreshBookmarks(currentUrlKey);
       showToast('Logged in & synced to cloud');
     } catch (error) {
-      console.error('[Text Bookmarks] SSO exchange or cloud sync failed:', error);
-      showToast(`SSO login failed: ${error?.message || 'exchange error'}`);
+      console.error('[Text Bookmarks] Cloud sync failed:', error);
+      showToast(`Cloud sync failed: ${error?.message || 'error'}`);
     }
   }
 
   async function cloudLogout() {
-    const client = cloudClient;
-    if (client && isCloudLoggedIn()) {
+    if (isCloudLoggedIn()) {
       try {
-        await client.auth.logout();
+        await getCloudClient().logout(); // 吊销 token 并清掉本地保存的 token
       } catch {
-        // Best-effort; token is revoked locally regardless.
+        // Best-effort; token is removed locally regardless.
       }
     }
     localStorage.removeItem(CLOUD_TOKEN_KEY);
-    cloudClient = null;
-    cloudKv = null;
     await refreshBookmarks(currentUrlKey);
     showToast('Logged out, using local storage');
   }
+
 
   async function migrateLocalToCloud() {
     const entries = [];
